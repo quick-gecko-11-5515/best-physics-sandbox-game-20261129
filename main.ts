@@ -1,21 +1,11 @@
-// Entry hand-in script for TUMBLEWORKS (Node 22, standard library only).
-// Deterministically copies game/ and screenshots/ into MAKEFUN_OUTPUT_DIR (or /output)
-// and emits dossier.json via the kit's buildDossier helper.
+// TUMBLEWORKS V2 — Deterministic make.fun hand-in packager (Node 22 stdlib only)
 
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-const ROOT_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const OUTPUT_DIR = resolve(process.env.MAKEFUN_OUTPUT_DIR || '/output');
 
 const DOSSIER_CAPS = {
@@ -25,40 +15,44 @@ const DOSSIER_CAPS = {
   game_max_bytes: 50331648,
 };
 
-function copyTreeSorted(srcDir: string, dstDir: string): void {
+function mirrorTreeSorted(srcDir: string, dstDir: string): void {
   mkdirSync(dstDir, { recursive: true });
-  const names = readdirSync(srcDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const entries = readdirSync(srcDir, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  );
 
-  for (const name of names) {
-    if (name.startsWith('.')) continue;
-    const srcPath = join(srcDir, name);
-    const dstPath = join(dstDir, name);
-    const stat = lstatSync(srcPath);
-
-    if (stat.isDirectory()) {
-      copyTreeSorted(srcPath, dstPath);
-    } else if (stat.isFile()) {
-      copyFileSync(srcPath, dstPath);
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const fromPath = join(srcDir, entry.name);
+    const toPath = join(dstDir, entry.name);
+    const st = lstatSync(fromPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symbolic link inside bundle: ${fromPath}`);
+    }
+    if (st.isDirectory()) {
+      mirrorTreeSorted(fromPath, toPath);
+    } else if (st.isFile()) {
+      copyFileSync(fromPath, toPath);
     }
   }
 }
 
-function stageDeliverables(): void {
+function packageEntry(): void {
   mkdirSync(OUTPUT_DIR, { recursive: true });
 
-  const outGame = join(OUTPUT_DIR, 'game');
-  const outShots = join(OUTPUT_DIR, 'screenshots');
-  const outDossier = join(OUTPUT_DIR, 'dossier.json');
+  const dstGame = join(OUTPUT_DIR, 'game');
+  const dstShots = join(OUTPUT_DIR, 'screenshots');
+  const dstDossier = join(OUTPUT_DIR, 'dossier.json');
 
-  if (existsSync(outGame)) rmSync(outGame, { recursive: true, force: true });
-  if (existsSync(outShots)) rmSync(outShots, { recursive: true, force: true });
-  if (existsSync(outDossier)) rmSync(outDossier, { force: true });
+  rmSync(dstGame, { recursive: true, force: true });
+  rmSync(dstShots, { recursive: true, force: true });
+  rmSync(dstDossier, { force: true });
 
-  copyTreeSorted(join(ROOT_DIR, 'game'), outGame);
-  copyTreeSorted(join(ROOT_DIR, 'screenshots'), outShots);
+  mirrorTreeSorted(join(REPO_ROOT, 'game'), dstGame);
+  mirrorTreeSorted(join(REPO_ROOT, 'screenshots'), dstShots);
 
   const dossierBytes = buildDossier(OUTPUT_DIR, DOSSIER_CAPS);
-  writeFileSync(outDossier, dossierBytes);
+  writeFileSync(dstDossier, dossierBytes);
 }
 
-stageDeliverables();
+packageEntry();

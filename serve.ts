@@ -1,18 +1,18 @@
-// Lightweight local static HTTP server for play-testing TUMBLEWORKS.
+// TUMBLEWORKS V2 — Local static server for offline desktop play-testing (Node 22 stdlib)
 
 import { createServer } from 'node:http';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { dirname, extname, join, normalize } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT_DIR = dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const GAME_DIR = join(ROOT_DIR, 'game');
-const PORT = Number.parseInt(process.env.PORT || '8080', 10) || 8080;
+const PORT = Number(process.env.PORT || 8080);
 
-const MIME_MAP: Record<string, string> = {
+const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
@@ -23,23 +23,31 @@ const MIME_MAP: Record<string, string> = {
 
 const server = createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
-  const relPath = normalize(urlPath === '/' ? '/index.html' : urlPath).replace(/^(\.\.[/\\])+/, '');
-  const fullPath = join(GAME_DIR, relPath);
+  const relPath = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+  const fullPath = resolve(GAME_DIR, relPath);
 
-  if (!fullPath.startsWith(GAME_DIR) || !existsSync(fullPath) || !statSync(fullPath).isFile()) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not found');
+  if (!fullPath.startsWith(GAME_DIR)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden');
     return;
   }
 
-  const ext = extname(fullPath).toLowerCase();
-  res.writeHead(200, {
-    'Content-Type': MIME_MAP[ext] || 'application/octet-stream',
-    'Cache-Control': 'no-store',
-  });
-  res.end(readFileSync(fullPath));
+  try {
+    const info = statSync(fullPath);
+    if (!info.isFile()) throw new Error('Not a file');
+    const body = readFileSync(fullPath);
+    const mime = CONTENT_TYPES[extname(fullPath).toLowerCase()] || 'application/octet-stream';
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Cache-Control': 'no-store',
+    });
+    res.end(body);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+  }
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`TUMBLEWORKS server listening on http://127.0.0.1:${PORT}`);
+  console.log(`TUMBLEWORKS V2 serving ${GAME_DIR} at http://127.0.0.1:${PORT}/`);
 });
