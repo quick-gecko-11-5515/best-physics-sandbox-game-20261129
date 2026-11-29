@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TUMBLEWORKS — 2D Physics Sandbox</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app-shell">
+      <canvas id="game-canvas" width="1280" height="720"></canvas>
+
+      <!-- Top HUD Bar -->
+      <header id="top-hud">
+        <div class="hud-group brand-group">
+          <span class="brand-logo">TUMBLEWORKS</span>
+          <span id="hud-mode-badge" class="state-pill" data-state="build">BUILD</span>
+        </div>
+
+        <nav class="hud-group mode-tabs" aria-label="Game Modes">
+          <button type="button" class="mode-tab active" data-mode-btn="bridge">Bridge</button>
+          <button type="button" class="mode-tab" data-mode-btn="tower">Tower</button>
+          <button type="button" class="mode-tab" data-mode-btn="demolish">Demolish</button>
+          <button type="button" class="mode-tab" data-mode-btn="freeplay">Free Play</button>
+        </nav>
+
+        <div class="hud-group sim-controls">
+          <button type="button" id="btn-play-pause" class="action-btn primary" title="Play / Pause [Space]">PLAY</button>
+          <button type="button" id="btn-reset" class="action-btn" title="Reset to Blueprint [Enter]">RESET</button>
+          <button type="button" id="btn-clear" class="action-btn subtle" title="Clear Player Parts">CLEAR</button>
+        </div>
+
+        <div class="hud-group hazard-controls">
+          <button type="button" id="btn-quake" class="hazard-btn" title="Trigger Earthquake [Q]">QUAKE</button>
+          <button type="button" id="btn-wind" class="hazard-btn" title="Toggle Wind Gusts [W]">WIND</button>
+          <button type="button" id="btn-bomb" class="hazard-btn danger" title="Detonate Bomb [B]">BOMB</button>
+        </div>
+
+        <div class="hud-group telemetry-group">
+          <div class="metric-pill">
+            <span class="metric-label">PARTS</span>
+            <span id="hud-parts" class="metric-val">0</span>
+          </div>
+          <div class="metric-pill score-pill">
+            <span class="metric-label">SCORE</span>
+            <span id="hud-score" class="metric-val">0</span>
+          </div>
+          <button type="button" id="btn-mute" class="mini-btn" title="Toggle Audio [M]">SFX ON</button>
+          <span class="fps-pill"><span id="hud-fps">60</span> FPS</span>
+        </div>
+      </header>
+
+      <!-- Compact Challenge Status Pill -->
+      <aside id="challenge-banner">
+        <span id="challenge-banner-title" class="banner-title">Bridge Crossing</span>
+        <span class="banner-sep">|</span>
+        <span id="challenge-banner-status" class="banner-status">Span the alpine ravine and drive the test rover across.</span>
+      </aside>
+
+      <!-- Bottom Build & Spawn Toolbar -->
+      <footer id="bottom-toolbar">
+        <div class="toolbar-section">
+          <div class="section-caption">BUILD PARTS</div>
+          <div id="build-parts-row" class="parts-row"></div>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <div class="toolbar-section">
+          <div class="section-caption">LAUNCH / SPAWN</div>
+          <div id="spawn-parts-row" class="parts-row"></div>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <div class="toolbar-section inspector-section">
+          <div class="inspector-top">
+            <span id="selected-part-name" class="selected-name">Wood Beam</span>
+            <div class="inspector-tools">
+              <button type="button" id="btn-rotate" class="tool-chip" title="Rotate 15° [R]">R 15°</button>
+              <button type="button" id="btn-grid-toggle" class="tool-chip active" title="Snap Grid [G]">GRID</button>
+            </div>
+          </div>
+          <div id="selected-part-meta" class="selected-meta">0° • Snap ON</div>
+        </div>
+      </footer>
+
+      <!-- Victory / Challenge Result Card -->
+      <section id="victory-panel" class="victory-card hidden" aria-live="polite">
+        <div class="victory-kicker">CHALLENGE CLEARED</div>
+        <h2 id="victory-title">BRIDGE CROSSING COMPLETE</h2>
+        <div id="victory-stars" class="victory-stars"></div>
+        <p id="victory-subtitle" class="victory-subtitle"></p>
+        <div id="victory-stats" class="victory-stats"></div>
+        <div class="victory-actions">
+          <button type="button" id="btn-victory-replay" class="action-btn">REPLAY BUILD</button>
+          <button type="button" id="btn-victory-next" class="action-btn primary">NEXT CHALLENGE</button>
+        </div>
+      </section>
+
+      <!-- Title Overlay -->
+      <section id="title-overlay" class="title-overlay hidden">
+        <div class="title-card">
+          <div class="title-eyebrow">2D ENGINEERING &amp; DEMOLITION SANDBOX</div>
+          <h1 class="title-heading">TUMBLEWORKS</h1>
+          <p class="title-tagline">
+            Snap timber beams, forged steel girders, motorized wheels, ropes, and coil springs —
+            then test your contraptions against gravity, canyon gaps, earthquakes, wind, and cannonfire.
+          </p>
+
+          <div class="title-controls-grid">
+            <div><strong>Click / Drag</strong><span>Place beams, auto-bolt joints, string ropes</span></div>
+            <div><strong>R / Scroll</strong><span>Rotate 15° &bull; <strong>G</strong> Grid Snap</span></div>
+            <div><strong>Right-Click</strong><span>Delete part (Build) or Slingshot (Play)</span></div>
+            <div><strong>Space / Q / B</strong><span>Play/Pause, Quake, Detonate Bomb</span></div>
+          </div>
+
+          <div class="title-mode-picks">
+            <button type="button" class="mode-card" data-title-mode="bridge">
+              <strong>1. Bridge Crossing</strong>
+              <span>Span the canyon for the test rover</span>
+            </button>
+            <button type="button" class="mode-card" data-title-mode="tower">
+              <strong>2. Quake Tower</strong>
+              <span>Survive 10s of seismic shaking</span>
+            </button>
+            <button type="button" class="mode-card" data-title-mode="demolish">
+              <strong>3. Demolition</strong>
+              <span>Topple the fortress with cannonballs</span>
+            </button>
+            <button type="button" class="mode-card" data-title-mode="freeplay">
+              <strong>4. Free Play</strong>
+              <span>Open workshop proving ground</span>
+            </button>
+          </div>
+
+          <button type="button" id="btn-start-workshop" class="start-btn">START WORKSHOP</button>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
