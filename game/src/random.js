@@ -1,34 +1,32 @@
-// Deterministic seeded PRNG (Mulberry32) for reproducible effects and scenes.
+// TUMBLEWORKS V2 — Seeded deterministic PRNG (Mulberry32)
 
-export function createRng(seed = 1) {
-  let state = (seed >>> 0) || 1;
+export class SeededRNG {
+  constructor(seed = 1) {
+    this.initialSeed = (Number(seed) >>> 0) || 1;
+    this.state = this.initialSeed;
+  }
 
-  function next() {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  reset(seed = this.initialSeed) {
+    this.initialSeed = (Number(seed) >>> 0) || 1;
+    this.state = this.initialSeed;
+  }
+
+  next() {
+    let t = (this.state += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
 
-  function range(min, max) {
-    return min + next() * (max - min);
+  range(min, max) {
+    return min + (max - min) * this.next();
   }
 
-  function int(min, max) {
-    return Math.floor(range(min, max + 1));
+  int(min, max) {
+    return Math.floor(this.range(min, max + 1));
   }
 
-  function chance(prob) {
-    return next() < prob;
+  pick(arr) {
+    return arr[Math.floor(this.next() * arr.length)];
   }
-
-  function pick(items) {
-    return items[Math.floor(next() * items.length)];
-  }
-
-  function reset(newSeed) {
-    state = (newSeed >>> 0) || 1;
-  }
-
-  return { next, range, int, chance, pick, reset };
 }

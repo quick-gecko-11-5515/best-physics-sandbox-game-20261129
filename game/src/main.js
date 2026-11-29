@@ -1,526 +1,350 @@
-// Main game controller for TUMBLEWORKS: state machine, fixed-timestep simulation loop,
-// blueprint snapshot/restore, toolbar wiring, and HUD updates.
+// TUMBLEWORKS V2 — Application entry point, fixed-timestep game loop, and HUD controller
 
-import { SoundEngine } from './audio.js';
-import { ChallengeManager } from './challenges.js';
-import { CHALLENGE_MODES, PART_BY_ID, PART_CATALOG, PHYSICS, WORLD_HEIGHT, WORLD_WIDTH } from './config.js';
+import { VIEWPORT, BUILD_TOOLS, SPAWN_TOOLS, findTool } from './config.js';
+import { GameWorld } from './world.js';
+import { SceneRenderer } from './render.js';
+import { ChallengeManager, CHALLENGE_LIST } from './challenges.js';
 import { InputController } from './input.js';
-import { renderPartIconDataUrl } from './parts.js';
-import { PhysicsWorld } from './physics.js';
-import { createRng } from './random.js';
-import { ParticleSystem, renderScene } from './render.js';
-import { applyDeterministicShot, parseShotQuery } from './shots.js';
-import {
-  buildSuspensionBridge,
-  buildTerrainForMode,
-  restoreBlueprint,
-  serializeBlueprint,
-} from './world.js';
+import { SoundEngine } from './audio.js';
+import { drawToolIcon } from './parts.js';
+import { getShotParams, runShotDirector } from './shots.js';
 
-export class TumbleworksApp {
+class TumbleworksApp {
   constructor() {
     this.canvas = document.getElementById('game-canvas');
-    this.canvas.width = WORLD_WIDTH;
-    this.canvas.height = WORLD_HEIGHT;
-    this.ctx = this.canvas.getContext('2d');
+    this.canvas.width = VIEWPORT.width;
+    this.canvas.height = VIEWPORT.height;
 
-    this.rng = createRng(1);
-    this.world = new PhysicsWorld();
-    this.particles = new ParticleSystem(this.rng);
-    this.audio = new SoundEngine();
+    this.sound = new SoundEngine();
+    this.world = new GameWorld(1);
+    this.world.sound = this.sound;
+    this.renderer = new SceneRenderer(this.canvas);
     this.challenges = new ChallengeManager();
 
-    this.state = 'title'; // 'title' | 'build' | 'play' | 'paused' | 'victory'
-    this.meta = null;
-    this.blueprint = null;
-    this.simTime = 0;
+    this.isPlaying = false;
     this.accumulator = 0;
-    this.lastRaf = 0;
+    this.lastTime = 0;
     this.fps = 60;
     this.fpsFrames = 0;
-    this.fpsTimer = 0;
-    this.frozenForShot = false;
+    this.fpsClock = 0;
 
-    this.bindPhysicsCallbacks();
-
-    this.input = new InputController(this.canvas, {
-      getWorld: () => this.world,
-      getMeta: () => this.meta,
-      unlockAudio: () => this.audio.unlock(),
-      togglePlayPause: () => this.togglePlayPause(),
-      resetBlueprint: () => this.resetToBlueprint(),
-      triggerQuake: () => this.triggerQuake(),
-      toggleWind: () => this.toggleWind(),
-      triggerBomb: () => this.triggerBomb(),
-      toggleMute: () => this.toggleMute(),
-      onPartSelected: (id) => this.selectPart(id),
-      onBlueprintMutated: (action) => this.handleBlueprintMutated(action),
-      onUiStateChanged: () => this.syncHud(),
-      spawnProjectile: (partId, x, y, vx, vy) => this.spawnProjectile(partId, x, y, vx, vy),
+    this.input = new InputController(this.canvas, this.world, {
+      onToolChange: () => this.syncToolUI(),
+      onTogglePlay: () => this.togglePlay(),
+      onBuildMutated: () => {
+        if (!this.isPlaying) this.world.captureSnapshot();
+        this.syncHUD();
+      },
+      onProjectileFired: () => {
+        if (!this.isPlaying) this.setPlaying(true);
+        this.syncHUD();
+      },
     });
 
-    this.buildToolbarUi();
-    this.bindControlsUi();
+    this.buildToolbarDOM();
+    this.buildModeButtonsDOM();
+    this.wireControls();
 
-    const shotReq = parseShotQuery();
-    if (shotReq) {
-      applyDeterministicShot(this, shotReq.shot, shotReq.seed);
-      return;
-    }
-
-    // Boot into live animated bridge scene behind the title screen
-    this.loadMode('bridge', { showTitle: true, prebuildDemo: true });
-    requestAnimationFrame((ts) => this.loop(ts));
-  }
-
-  bindPhysicsCallbacks() {
-    this.world.onImpact = ({ x, y, nx, ny, impulse, a, b }) => {
-      const mat = a.isStatic ? b.material : a.material;
-      this.particles.emitImpactDust(x, y, nx, ny, impulse, mat);
-      this.audio.playImpact(mat, impulse);
-    };
-    this.world.onBreak = ({ x, y }) => {
-      this.particles.emitJointBreak(x, y);
-      this.audio.playSnap();
-    };
-    this.world.onExplode = ({ x, y, radius }) => {
-      this.particles.emitExplosion(x, y, radius);
-      this.audio.playExplosion();
-    };
-  }
-
-  buildToolbarUi() {
-    const buildContainer = document.getElementById('build-parts-row');
-    const spawnContainer = document.getElementById('spawn-parts-row');
-    buildContainer.innerHTML = '';
-    spawnContainer.innerHTML = '';
-
-    for (const part of PART_CATALOG) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'part-btn';
-      btn.dataset.partId = part.id;
-      btn.title = `${part.name} [${part.hotkey}] — ${part.description}`;
-
-      const iconUrl = renderPartIconDataUrl(part.id, 40);
-      const img = document.createElement('img');
-      img.src = iconUrl;
-      img.alt = part.name;
-      img.width = 34;
-      img.height = 34;
-
-      const label = document.createElement('span');
-      label.className = 'part-label';
-      label.textContent = part.shortName;
-
-      const keyBadge = document.createElement('span');
-      keyBadge.className = 'part-key';
-      keyBadge.textContent = part.hotkey;
-
-      btn.appendChild(keyBadge);
-      btn.appendChild(img);
-      btn.appendChild(label);
-
-      btn.addEventListener('click', () => {
-        this.audio.unlock();
-        this.audio.playUiClick(580);
-        this.selectPart(part.id);
-      });
-
-      if (part.category === 'build') {
-        buildContainer.appendChild(btn);
-      } else {
-        spawnContainer.appendChild(btn);
-      }
-    }
-  }
-
-  bindControlsUi() {
-    // Mode switcher buttons in top HUD
-    document.querySelectorAll('[data-mode-btn]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.audio.unlock();
-        this.audio.playUiClick(500);
-        this.loadMode(btn.dataset.modeBtn, { showTitle: false });
-      });
-    });
-
-    // Title screen start + mode cards
-    document.getElementById('btn-start-workshop').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(660);
-      this.loadMode('bridge', { showTitle: false });
-    });
-
-    document.querySelectorAll('[data-title-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.audio.unlock();
-        this.audio.playUiClick(620);
-        this.loadMode(btn.dataset.titleMode, { showTitle: false });
-      });
-    });
-
-    document.getElementById('btn-play-pause').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(540);
-      this.togglePlayPause();
-    });
-    document.getElementById('btn-reset').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(420);
-      this.resetToBlueprint();
-    });
-    document.getElementById('btn-clear').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(360);
-      this.clearPlayerParts();
-    });
-    document.getElementById('btn-quake').addEventListener('click', () => {
-      this.audio.unlock();
-      this.triggerQuake();
-    });
-    document.getElementById('btn-wind').addEventListener('click', () => {
-      this.audio.unlock();
-      this.toggleWind();
-    });
-    document.getElementById('btn-bomb').addEventListener('click', () => {
-      this.audio.unlock();
-      this.triggerBomb();
-    });
-    document.getElementById('btn-mute').addEventListener('click', () => {
-      this.toggleMute();
-    });
-    document.getElementById('btn-grid-toggle').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(500);
-      this.input.gridSnap = !this.input.gridSnap;
-      this.syncHud();
-    });
-    document.getElementById('btn-rotate').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(520);
-      this.input.rotateBy(1);
-    });
-
-    // Victory overlay actions
-    document.getElementById('btn-victory-replay').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(500);
-      this.hideVictory();
-      this.resetToBlueprint();
-    });
-    document.getElementById('btn-victory-next').addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick(640);
-      const order = CHALLENGE_MODES.map((m) => m.id);
-      const nextIdx = (order.indexOf(this.challenges.mode) + 1) % order.length;
-      this.hideVictory();
-      this.loadMode(order[nextIdx], { showTitle: false });
-    });
-  }
-
-  loadMode(modeId, options = {}) {
-    this.particles.clear();
-    this.challenges.setMode(modeId);
-    this.meta = buildTerrainForMode(this.world, modeId);
-    this.world.windActive = false;
-
-    if (options.prebuildDemo && modeId === 'bridge') {
-      buildSuspensionBridge(this.world, 382, 898, 448);
-    }
-
-    this.blueprint = serializeBlueprint(this.world, this.meta);
-    this.hideVictory();
-
-    if (options.showTitle) {
-      this.setState('title');
-      this.showTitle();
+    const shotParams = getShotParams();
+    if (shotParams) {
+      runShotDirector(this, shotParams.shot, shotParams.seed);
+      window.__TUMBLEWORKS_SHOT_READY = true;
     } else {
-      this.hideTitle();
-      if (modeId === 'demolish') {
-        this.selectPart('cannonball');
-        this.setState('play');
-      } else {
-        this.selectPart('wood_beam');
-        this.setState('build');
-      }
+      this.loadMode('bridge', 1);
+      this.syncHUD();
+      this.renderFrame();
+      requestAnimationFrame((ts) => this.loop(ts));
     }
-    this.syncHud();
   }
 
-  setState(nextState) {
-    this.state = nextState;
-    this.input.modeState = nextState;
-    this.syncHud();
+  buildModeButtonsDOM() {
+    const host = document.getElementById('mode-tabs');
+    host.innerHTML = '';
+    for (const ch of CHALLENGE_LIST) {
+      const btn = document.createElement('button');
+      btn.className = 'mode-tab';
+      btn.dataset.mode = ch.id;
+      btn.textContent = ch.short;
+      btn.addEventListener('click', () => {
+        this.sound.playClick(480);
+        this.loadMode(ch.id, 1);
+      });
+      host.appendChild(btn);
+    }
   }
 
-  showTitle() {
-    document.getElementById('title-overlay').classList.remove('hidden');
+  buildToolbarDOM() {
+    const buildHost = document.getElementById('build-tools');
+    const spawnHost = document.getElementById('spawn-tools');
+    buildHost.innerHTML = '';
+    spawnHost.innerHTML = '';
+
+    const makeTile = (tool) => {
+      const btn = document.createElement('button');
+      btn.className = 'tool-tile';
+      btn.dataset.tool = tool.id;
+      btn.title = `${tool.name} (${tool.key}) — ${tool.hint}`;
+
+      const badge = document.createElement('span');
+      badge.className = 'tool-key';
+      badge.textContent = tool.key;
+
+      const icon = document.createElement('canvas');
+      icon.width = 36;
+      icon.height = 30;
+      icon.className = 'tool-icon';
+      drawToolIcon(icon, tool.id);
+
+      const lbl = document.createElement('span');
+      lbl.className = 'tool-name';
+      lbl.textContent = tool.short;
+
+      btn.appendChild(badge);
+      btn.appendChild(icon);
+      btn.appendChild(lbl);
+      btn.addEventListener('click', () => {
+        this.sound.playClick(540);
+        this.input.setTool(tool.id);
+      });
+      return btn;
+    };
+
+    for (const t of BUILD_TOOLS) buildHost.appendChild(makeTile(t));
+    for (const t of SPAWN_TOOLS) spawnHost.appendChild(makeTile(t));
+    this.syncToolUI();
   }
 
-  hideTitle() {
-    document.getElementById('title-overlay').classList.add('hidden');
+  wireControls() {
+    document.getElementById('btn-start').addEventListener('click', () => {
+      this.sound.playClick(620);
+      this.hideTitleOverlay();
+    });
+
+    document.getElementById('btn-play').addEventListener('click', () => {
+      this.sound.playClick(560);
+      this.togglePlay();
+    });
+
+    document.getElementById('btn-reset').addEventListener('click', () => {
+      this.sound.playClick(360);
+      this.resetCurrentBuild();
+    });
+
+    document.getElementById('btn-clear').addEventListener('click', () => {
+      this.sound.playClick(260);
+      this.clearBuiltParts();
+    });
+
+    document.getElementById('btn-quake').addEventListener('click', () => {
+      if (!this.isPlaying) this.setPlaying(true);
+      this.world.physics.triggerQuake(5.5, 1.0);
+      this.sound.playImpact('steel', 0.8);
+    });
+
+    document.getElementById('btn-wind').addEventListener('click', () => {
+      if (!this.isPlaying) this.setPlaying(true);
+      this.world.physics.triggerWind(6.0, 1);
+      this.sound.playClick(420);
+    });
+
+    document.getElementById('btn-bomb').addEventListener('click', () => {
+      if (!this.isPlaying) this.setPlaying(true);
+      const targets = this.world.physics.bodies.filter((b) => !b.isStatic);
+      const cx = targets.length ? targets[Math.floor(targets.length / 2)].x : 640;
+      const cy = targets.length ? targets[Math.floor(targets.length / 2)].y : 380;
+      this.world.physics.detonateBomb(cx, cy, 175, 1080, null);
+    });
+
+    document.getElementById('btn-sfx').addEventListener('click', () => {
+      const muted = this.sound.toggleMute();
+      document.getElementById('btn-sfx').textContent = muted ? 'SFX OFF' : 'SFX ON';
+    });
+
+    document.getElementById('btn-rotate').addEventListener('click', () => {
+      this.input.rotateBy(15);
+      this.sound.playClick(520);
+    });
+
+    document.getElementById('btn-snap').addEventListener('click', () => {
+      this.input.toggleSnap();
+      this.sound.playClick(520);
+    });
+
+    document.getElementById('btn-replay').addEventListener('click', () => {
+      this.sound.playClick(440);
+      this.resetCurrentBuild();
+    });
+
+    document.getElementById('btn-next').addEventListener('click', () => {
+      this.sound.playClick(640);
+      this.loadMode(this.challenges.nextMode(), 1);
+    });
   }
 
-  showVictory() {
-    this.setState('victory');
-    const panel = document.getElementById('victory-panel');
-    panel.classList.remove('hidden');
+  hideTitleOverlay() {
+    const el = document.getElementById('title-overlay');
+    if (el) el.classList.add('hidden');
+  }
 
-    const modeDef = this.challenges.getModeDef();
-    document.getElementById('victory-title').textContent = `${modeDef.title.toUpperCase()} COMPLETE`;
-    document.getElementById('victory-subtitle').textContent = this.challenges.statusLine;
+  showVictoryOverlay() {
+    const card = document.getElementById('victory-card');
+    const info = this.challenges.getInfo();
+    document.getElementById('victory-title').textContent = `${info.title} COMPLETE`;
+    document.getElementById('victory-sub').textContent = this.challenges.statusLine;
 
     const starsEl = document.getElementById('victory-stars');
     starsEl.innerHTML = '';
-    for (let i = 0; i < 3; i++) {
+    for (let i = 1; i <= 3; i++) {
       const span = document.createElement('span');
-      span.className = i < this.challenges.stars ? 'star earned' : 'star empty';
-      span.textContent = '\u2605';
+      span.className = i <= this.challenges.stars ? 'star earned' : 'star';
+      span.textContent = '★';
       starsEl.appendChild(span);
     }
 
-    const statsEl = document.getElementById('victory-stats');
-    statsEl.innerHTML = '';
-    for (const item of this.challenges.summaryDetails) {
-      const row = document.createElement('div');
-      row.className = 'stat-cell';
-      row.innerHTML = `<span class="stat-k">${item.label}</span><span class="stat-v">${item.value}</span>`;
-      statsEl.appendChild(row);
-    }
+    const m = this.challenges.metrics;
+    document.getElementById('m-a-label').textContent = m.aLabel || 'RESULT';
+    document.getElementById('m-a-val').textContent = m.aVal || '100%';
+    document.getElementById('m-b-label').textContent = m.bLabel || 'PARTS';
+    document.getElementById('m-b-val').textContent = m.bVal || '0';
+    document.getElementById('m-c-label').textContent = m.cLabel || 'TIME';
+    document.getElementById('m-c-val').textContent = m.cVal || '0.0s';
+    document.getElementById('m-d-label').textContent = m.dLabel || 'FINAL SCORE';
+    document.getElementById('m-d-val').textContent = m.dVal || `${this.challenges.score}`;
+
+    card.classList.remove('hidden');
   }
 
-  hideVictory() {
-    document.getElementById('victory-panel').classList.add('hidden');
+  hideVictoryOverlay() {
+    document.getElementById('victory-card').classList.add('hidden');
   }
 
-  selectPart(partId) {
-    if (!PART_BY_ID[partId]) return;
-    this.input.selectedPart = partId;
-    this.syncHud();
-  }
+  loadMode(mode, seed = 1) {
+    this.isPlaying = false;
+    this.hideVictoryOverlay();
+    this.world.setupMode(mode, seed);
+    this.challenges.reset(mode);
 
-  handleBlueprintMutated(action) {
-    this.audio.playUiClick(action === 'delete' ? 310 : 620);
-    if (this.state === 'build') {
-      this.blueprint = serializeBlueprint(this.world, this.meta);
-    }
-    this.syncHud();
-  }
-
-  clearPlayerParts() {
-    if (this.state !== 'build') {
-      this.resetToBlueprint();
-    }
-    this.world.bodies = this.world.bodies.filter((b) => !b.userBuilt || b.isStatic);
-    this.world.constraints = this.world.constraints.filter((c) => !c.userBuilt);
-    this.blueprint = serializeBlueprint(this.world, this.meta);
-    this.syncHud();
-  }
-
-  togglePlayPause() {
-    if (this.state === 'title') {
-      this.hideTitle();
-      this.setState('build');
-      return;
-    }
-    if (this.state === 'build') {
-      this.blueprint = serializeBlueprint(this.world, this.meta);
-      this.challenges.resetRunStats();
-      this.setState('play');
-    } else if (this.state === 'play') {
-      this.setState('paused');
-    } else if (this.state === 'paused' || this.state === 'victory') {
-      this.hideVictory();
-      this.setState('play');
-    }
-  }
-
-  resetToBlueprint() {
-    if (!this.blueprint) return;
-    this.particles.clear();
-    this.hideVictory();
-    restoreBlueprint(this.world, this.meta, this.blueprint);
-    this.challenges.resetRunStats();
-    this.setState(this.challenges.mode === 'demolish' ? 'play' : 'build');
-    this.syncHud();
-  }
-
-  triggerQuake() {
-    if (this.state === 'build') {
-      this.blueprint = serializeBlueprint(this.world, this.meta);
-      this.setState('play');
-    }
-    this.world.triggerQuake(5.5, 1.0);
-    this.audio.playExplosion();
-    this.syncHud();
-  }
-
-  toggleWind() {
-    this.world.windActive = !this.world.windActive;
-    this.audio.playUiClick(this.world.windActive ? 680 : 410);
-    this.syncHud();
-  }
-
-  triggerBomb() {
-    if (this.state === 'build') {
-      this.blueprint = serializeBlueprint(this.world, this.meta);
-      this.setState('play');
-    }
-    // Detonate any existing TNT kegs first, else blast near center of active dynamic structures
-    const tnt = this.world.bodies.find((b) => b.material === 'explosive');
-    if (tnt) {
-      tnt.detonated = true;
-      this.world.step(PHYSICS.fixedDt);
+    if (mode === 'demolish' || mode === 'target') {
+      this.input.setTool('bomb');
     } else {
-      const dynamic = this.world.bodies.filter((b) => !b.isStatic);
-      let bx = 640;
-      let by = 430;
-      if (dynamic.length > 0) {
-        const target = dynamic[dynamic.length - 1];
-        bx = target.x;
-        by = target.y;
-      }
-      this.world.triggerExplosion(bx, by, 225, 1020);
-    }
-    this.syncHud();
-  }
-
-  toggleMute() {
-    this.audio.toggleMute();
-    this.syncHud();
-  }
-
-  spawnProjectile(partId, x, y, vx, vy) {
-    const def = PART_BY_ID[partId] || PART_BY_ID.cannonball;
-    if (this.state === 'build') {
-      this.blueprint = serializeBlueprint(this.world, this.meta);
-      this.setState('play');
-    }
-    this.world.addBody({
-      kind: def.kind,
-      partType: def.id,
-      material: def.material,
-      x,
-      y,
-      w: def.w,
-      h: def.h,
-      radius: def.radius,
-      vx,
-      vy,
-      omega: vx > 0 ? 4.2 : -4.2,
-      tag: 'projectile',
-      userBuilt: true,
-    });
-    this.challenges.recordShotFired();
-    this.audio.playUiClick(340);
-    this.syncHud();
-  }
-
-  syncHud() {
-    const part = PART_BY_ID[this.input.selectedPart] || PART_CATALOG[0];
-    const metrics = this.challenges.computeBuildMetrics(this.world);
-    const modeDef = this.challenges.getModeDef();
-
-    // Active mode highlight
-    document.querySelectorAll('[data-mode-btn]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.modeBtn === this.challenges.mode);
-    });
-
-    // Active part highlight
-    document.querySelectorAll('.part-btn').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.partId === this.input.selectedPart);
-    });
-
-    // Play/Pause button state
-    const playBtn = document.getElementById('btn-play-pause');
-    if (this.state === 'play') {
-      playBtn.textContent = 'PAUSE';
-      playBtn.classList.add('running');
-    } else {
-      playBtn.textContent = 'PLAY';
-      playBtn.classList.remove('running');
+      this.input.setTool('woodBeam');
     }
 
-    // Wind / Quake / Mute active toggles
-    document.getElementById('btn-wind').classList.toggle('active', this.world.windActive);
-    document.getElementById('btn-quake').classList.toggle('active', this.world.quakeTime > 0);
-    document.getElementById('btn-mute').textContent = this.audio.muted ? 'MUTED' : 'SFX ON';
-    document.getElementById('btn-grid-toggle').classList.toggle('active', this.input.gridSnap);
+    this.syncHUD();
+    this.renderFrame();
+  }
 
-    // Status pills
-    document.getElementById('hud-mode-badge').textContent =
-      this.state === 'build' ? 'BUILD' : this.state === 'play' ? 'LIVE' : this.state.toUpperCase();
-    document.getElementById('hud-mode-badge').dataset.state = this.state;
-    document.getElementById('hud-parts').textContent = `${metrics.parts}`;
-    document.getElementById('hud-score').textContent = `${this.challenges.score}`;
-    document.getElementById('hud-fps').textContent = `${this.fps}`;
+  setPlaying(flag) {
+    if (flag && !this.isPlaying) {
+      this.world.captureSnapshot();
+    }
+    this.isPlaying = flag;
+    this.syncHUD();
+  }
 
-    // Selected part readout
-    const deg = Math.round(((this.input.rotation * 180) / Math.PI + 360) % 360);
-    document.getElementById('selected-part-name').textContent = part.name;
-    document.getElementById('selected-part-meta').textContent =
-      part.category === 'spawn'
+  togglePlay() {
+    this.setPlaying(!this.isPlaying);
+  }
+
+  resetCurrentBuild() {
+    this.isPlaying = false;
+    this.hideVictoryOverlay();
+    this.world.restoreSnapshot();
+    this.challenges.reset(this.world.mode);
+    this.syncHUD();
+    this.renderFrame();
+  }
+
+  clearBuiltParts() {
+    this.isPlaying = false;
+    this.hideVictoryOverlay();
+    this.world.physics.bodies = this.world.physics.bodies.filter((b) => b.role !== 'build');
+    this.world.physics.constraints = this.world.physics.constraints.filter((c) => c.role !== 'build');
+    this.world.captureSnapshot();
+    this.syncHUD();
+    this.renderFrame();
+  }
+
+  syncToolUI() {
+    const active = this.input.getTool();
+    document.querySelectorAll('.tool-tile').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tool === active.id);
+    });
+    document.getElementById('active-tool-name').textContent = active.name;
+    document.getElementById('active-tool-meta').textContent =
+      active.mode === 'sling'
         ? 'Drag anywhere to slingshot'
-        : `${deg}° • Snap ${this.input.gridSnap ? 'ON' : 'OFF'}`;
-
-    // Challenge objective banner
-    const objTitle = document.getElementById('challenge-banner-title');
-    const objStatus = document.getElementById('challenge-banner-status');
-    objTitle.textContent = modeDef.title;
-    objStatus.textContent = this.challenges.statusLine || modeDef.subtitle;
+        : `${this.input.rotationDeg}° • Snap ${this.input.snapEnabled ? 'ON' : 'OFF'}`;
+    document.getElementById('btn-snap').classList.toggle('active', this.input.snapEnabled);
   }
 
-  renderFrame(time) {
-    renderScene(this.ctx, this.world, this.meta, this.particles, this.input, time);
+  syncHUD() {
+    const info = this.challenges.getInfo();
+    const statePill = document.getElementById('state-pill');
+    if (this.challenges.completed) {
+      statePill.textContent = 'VICTORY';
+      statePill.className = 'state-pill victory';
+    } else if (this.isPlaying) {
+      statePill.textContent = 'LIVE';
+      statePill.className = 'state-pill live';
+    } else {
+      statePill.textContent = 'BUILD';
+      statePill.className = 'state-pill build';
+    }
+
+    document.querySelectorAll('.mode-tab').forEach((tab) => {
+      tab.classList.toggle('active', tab.dataset.mode === this.world.mode);
+    });
+
+    const playBtn = document.getElementById('btn-play');
+    playBtn.textContent = this.isPlaying ? 'PAUSE' : 'PLAY';
+    playBtn.classList.toggle('playing', this.isPlaying);
+
+    document.getElementById('hud-parts').textContent = `${this.world.getBuiltPartCount()}`;
+    document.getElementById('hud-score').textContent = `${this.challenges.score}`;
+    document.getElementById('hud-fps').textContent = `${this.fps} FPS`;
+    document.getElementById('banner-title').textContent = info.title;
+    document.getElementById('banner-desc').textContent = this.challenges.statusLine || info.desc;
+
+    this.syncToolUI();
+  }
+
+  renderFrame() {
+    this.renderer.render(this.world, this.input, {
+      isBuildMode: !this.isPlaying,
+      mode: this.world.mode,
+    });
   }
 
   loop(ts) {
-    if (this.frozenForShot) return;
-
-    if (!this.lastRaf) this.lastRaf = ts;
-    const dt = Math.min(0.05, (ts - this.lastRaf) / 1000);
-    this.lastRaf = ts;
+    if (!this.lastTime) this.lastTime = ts;
+    const rawDt = Math.min(0.05, (ts - this.lastTime) / 1000);
+    this.lastTime = ts;
 
     this.fpsFrames++;
-    this.fpsTimer += dt;
-    if (this.fpsTimer >= 0.5) {
-      this.fps = Math.round(this.fpsFrames / this.fpsTimer);
+    this.fpsClock += rawDt;
+    if (this.fpsClock >= 0.5) {
+      this.fps = Math.round(this.fpsFrames / this.fpsClock);
       this.fpsFrames = 0;
-      this.fpsTimer = 0;
-      document.getElementById('hud-fps').textContent = `${this.fps}`;
+      this.fpsClock = 0;
     }
 
-    if (this.state === 'play' || this.state === 'title') {
-      this.accumulator += dt;
-      while (this.accumulator >= PHYSICS.fixedDt) {
-        this.world.step(PHYSICS.fixedDt);
-        this.particles.update(PHYSICS.fixedDt);
-        this.simTime += PHYSICS.fixedDt;
+    const fixedDt = 1 / 60;
+    this.accumulator += rawDt;
+    const wasCompleted = this.challenges.completed;
 
-        if (this.state === 'play') {
-          const ev = this.challenges.update(this.world, this.meta, PHYSICS.fixedDt, true);
-          if (ev && ev.event === 'victory') {
-            this.particles.emitConfetti(ev.x, ev.y, 44);
-            this.audio.playVictory();
-            this.showVictory();
-          }
-        } else if (this.state === 'title') {
-          // Loop demo rover softly behind title overlay
-          const chassis = this.world.bodies.find((b) => b.id === this.meta.roverBodyIds[0]);
-          if (chassis && (chassis.x > 1060 || chassis.y > 600)) {
-            restoreBlueprint(this.world, this.meta, this.blueprint);
-          }
-        }
-        this.accumulator -= PHYSICS.fixedDt;
-      }
-      this.syncHud();
-    } else {
-      this.particles.update(dt);
-      this.simTime += dt;
+    while (this.accumulator >= fixedDt) {
+      this.world.step(fixedDt, this.isPlaying);
+      this.challenges.update(this.world, fixedDt, this.isPlaying);
+      this.accumulator -= fixedDt;
     }
 
-    this.renderFrame(this.simTime);
+    if (!wasCompleted && this.challenges.completed) {
+      this.showVictoryOverlay();
+    }
+
+    this.syncHUD();
+    this.renderFrame();
     requestAnimationFrame((nextTs) => this.loop(nextTs));
   }
 }

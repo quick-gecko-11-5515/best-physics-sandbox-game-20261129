@@ -1,1003 +1,853 @@
-// Canvas 2D renderer for TUMBLEWORKS: alpine workshop backdrop, terrain, parts,
-// constraints, force/impact particles, build ghost cursor, and slingshot trajectory.
+// TUMBLEWORKS V2 — Layered parallax workshop-valley renderer, material FX, and build overlays
 
-import { PALETTE, PART_BY_ID, PHYSICS, WORLD_HEIGHT, WORLD_WIDTH } from './config.js';
-import { drawConstraint, drawPartBody } from './parts.js';
+import { VIEWPORT, PALETTE, findTool } from './config.js';
+import { drawBody, drawConstraint } from './parts.js';
 
-export class ParticleSystem {
-  constructor(rng) {
-    this.rng = rng;
-    this.particles = [];
-    this.rings = [];
+export class SceneRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
   }
 
-  clear() {
-    this.particles = [];
-    this.rings = [];
-  }
+  render(world, input, state) {
+    const ctx = this.ctx;
+    const W = VIEWPORT.width;
+    const H = VIEWPORT.height;
 
-  emitImpactDust(x, y, nx, ny, impulse, material) {
-    const intensity = Math.min(1, (impulse - 140) / 1100);
-    const count = Math.max(3, Math.round(4 + intensity * 10));
-
-    for (let i = 0; i < count; i++) {
-      const spread = this.rng.range(-1.1, 1.1);
-      const speed = this.rng.range(35, 165) * (0.45 + intensity);
-      const baseAngle = Math.atan2(-ny, -nx) + spread;
-      const isSpark = (material === 'steel' || material === 'iron') && this.rng.chance(0.55);
-
-      this.particles.push({
-        kind: isSpark ? 'spark' : 'dust',
-        x: x + this.rng.range(-5, 5),
-        y: y + this.rng.range(-5, 5),
-        vx: Math.cos(baseAngle) * speed,
-        vy: Math.sin(baseAngle) * speed - this.rng.range(10, 45),
-        size: isSpark ? this.rng.range(2, 3.8) : this.rng.range(5, 13) * (0.6 + intensity * 0.6),
-        age: 0,
-        life: isSpark ? this.rng.range(0.22, 0.45) : this.rng.range(0.45, 0.95),
-        rot: this.rng.range(0, Math.PI * 2),
-        vrot: this.rng.range(-6, 6),
-        color: isSpark
-          ? this.rng.pick(['#fef08a', '#fb923c', '#ffffff'])
-          : this.rng.pick(['#e7d7bf', '#cbb69a', '#b6a187']),
-      });
-    }
-
-    // Splinters on hard wooden impacts
-    if ((material === 'wood' || material === 'crate') && impulse > 460) {
-      const splinters = Math.min(8, Math.round(intensity * 7) + 2);
-      for (let i = 0; i < splinters; i++) {
-        const ang = this.rng.range(-Math.PI, 0);
-        const spd = this.rng.range(90, 260);
-        this.particles.push({
-          kind: 'splinter',
-          x,
-          y,
-          vx: Math.cos(ang) * spd,
-          vy: Math.sin(ang) * spd - 35,
-          size: this.rng.range(8, 16),
-          age: 0,
-          life: this.rng.range(0.55, 1.15),
-          rot: this.rng.range(0, Math.PI * 2),
-          vrot: this.rng.range(-12, 12),
-          color: this.rng.pick(['#c98a4b', '#a46831', '#e5b378']),
-        });
-      }
-    }
-  }
-
-  emitJointBreak(x, y) {
-    for (let i = 0; i < 12; i++) {
-      const ang = this.rng.range(0, Math.PI * 2);
-      const spd = this.rng.range(80, 260);
-      this.particles.push({
-        kind: 'spark',
-        x,
-        y,
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd - 40,
-        size: this.rng.range(2.5, 4.5),
-        age: 0,
-        life: this.rng.range(0.28, 0.62),
-        rot: 0,
-        vrot: 0,
-        color: this.rng.pick(['#fef08a', '#f59e0b', '#fb7185', '#ffffff']),
-      });
-    }
-    this.rings.push({ x, y, radius: 6, maxRadius: 42, age: 0, life: 0.28, color: '#fbbf24' });
-  }
-
-  emitExplosion(x, y, radius = 210) {
-    this.rings.push({ x, y, radius: 14, maxRadius: radius * 0.92, age: 0, life: 0.45, color: '#fb923c' });
-    this.rings.push({ x, y, radius: 8, maxRadius: radius * 0.56, age: 0, life: 0.3, color: '#fef08a' });
-
-    // Fireball puffs
-    for (let i = 0; i < 24; i++) {
-      const ang = this.rng.range(0, Math.PI * 2);
-      const spd = this.rng.range(50, 320);
-      this.particles.push({
-        kind: 'fire',
-        x: x + this.rng.range(-14, 14),
-        y: y + this.rng.range(-14, 14),
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd - 45,
-        size: this.rng.range(14, 34),
-        age: 0,
-        life: this.rng.range(0.32, 0.72),
-        rot: 0,
-        vrot: 0,
-        color: this.rng.pick(['#fef08a', '#fb923c', '#ef4444', '#f97316']),
-      });
-    }
-
-    // Rising smoke & debris splinters
-    for (let i = 0; i < 22; i++) {
-      const ang = this.rng.range(0, Math.PI * 2);
-      const spd = this.rng.range(40, 230);
-      this.particles.push({
-        kind: 'smoke',
-        x: x + this.rng.range(-18, 18),
-        y: y + this.rng.range(-18, 18),
-        vx: Math.cos(ang) * spd * 0.65,
-        vy: Math.sin(ang) * spd * 0.65 - 75,
-        size: this.rng.range(18, 36),
-        age: 0,
-        life: this.rng.range(0.8, 1.55),
-        rot: 0,
-        vrot: 0,
-        color: this.rng.pick(['#475569', '#64748b', '#334155', '#94a3b8']),
-      });
-    }
-
-    for (let i = 0; i < 16; i++) {
-      const ang = this.rng.range(-Math.PI, 0.2);
-      const spd = this.rng.range(140, 420);
-      this.particles.push({
-        kind: 'splinter',
-        x,
-        y,
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd - 60,
-        size: this.rng.range(9, 18),
-        age: 0,
-        life: this.rng.range(0.65, 1.25),
-        rot: this.rng.range(0, Math.PI * 2),
-        vrot: this.rng.range(-15, 15),
-        color: this.rng.pick(['#d97706', '#92400e', '#475569', '#c98a4b']),
-      });
-    }
-  }
-
-  emitConfetti(x, y, count = 28) {
-    const colors = ['#f59e0b', '#22c55e', '#38bdf8', '#f43f5e', '#fde047'];
-    for (let i = 0; i < count; i++) {
-      const ang = this.rng.range(-Math.PI * 0.9, -Math.PI * 0.1);
-      const spd = this.rng.range(110, 320);
-      this.particles.push({
-        kind: 'confetti',
-        x: x + this.rng.range(-18, 18),
-        y: y + this.rng.range(-12, 12),
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd - 40,
-        size: this.rng.range(5, 9),
-        age: 0,
-        life: this.rng.range(1.1, 2.0),
-        rot: this.rng.range(0, Math.PI * 2),
-        vrot: this.rng.range(-10, 10),
-        color: this.rng.pick(colors),
-      });
-    }
-  }
-
-  update(dt) {
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      const p = this.particles[i];
-      p.age += dt;
-      if (p.age >= p.life) {
-        this.particles.splice(i, 1);
-        continue;
-      }
-      if (p.kind === 'dust' || p.kind === 'smoke') {
-        p.vx *= 0.95;
-        p.vy = p.vy * 0.95 - 18 * dt;
-        p.size += 12 * dt;
-      } else if (p.kind === 'fire') {
-        p.vx *= 0.92;
-        p.vy = p.vy * 0.92 - 35 * dt;
-        p.size *= 0.985;
-      } else if (p.kind === 'confetti') {
-        p.vx *= 0.985;
-        p.vy += 260 * dt;
-      } else {
-        p.vy += 580 * dt;
-      }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.rot += p.vrot * dt;
-    }
-
-    for (let i = this.rings.length - 1; i >= 0; i--) {
-      const r = this.rings[i];
-      r.age += dt;
-      if (r.age >= r.life) {
-        this.rings.splice(i, 1);
-        continue;
-      }
-      const t = r.age / r.life;
-      r.radius = r.maxRadius * (1 - Math.pow(1 - t, 2.4));
-    }
-  }
-
-  draw(ctx) {
-    for (let i = 0; i < this.rings.length; i++) {
-      const r = this.rings[i];
-      const alpha = Math.max(0, 1 - r.age / r.life);
-      ctx.save();
-      ctx.strokeStyle = r.color;
-      ctx.globalAlpha = alpha * 0.85;
-      ctx.lineWidth = 4.5 * alpha + 1;
-      ctx.beginPath();
-      ctx.arc(r.x, r.y, r.radius, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    for (let i = 0; i < this.particles.length; i++) {
-      const p = this.particles[i];
-      const alpha = Math.max(0, 1 - p.age / p.life);
-      ctx.save();
-      ctx.globalAlpha = p.kind === 'smoke' ? alpha * 0.58 : alpha * 0.9;
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.rot);
-
-      if (p.kind === 'splinter') {
-        ctx.fillStyle = p.color;
-        ctx.strokeStyle = '#3b1e08';
-        ctx.lineWidth = 0.8;
-        ctx.fillRect(-p.size * 0.5, -2.2, p.size, 4.4);
-        ctx.strokeRect(-p.size * 0.5, -2.2, p.size, 4.4);
-      } else if (p.kind === 'confetti') {
-        ctx.fillStyle = p.color;
-        ctx.fillRect(-p.size * 0.5, -p.size * 0.3, p.size, p.size * 0.6);
-      } else if (p.kind === 'spark') {
-        ctx.fillStyle = p.color;
-        ctx.beginPath();
-        ctx.arc(0, 0, p.size, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillStyle = p.color;
-        ctx.beginPath();
-        ctx.arc(0, 0, p.size, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
-  }
-}
-
-function drawSkyAndMountains(ctx, time, windActive) {
-  // Golden-hour alpine sky gradient
-  const sky = ctx.createLinearGradient(0, 0, 0, WORLD_HEIGHT);
-  sky.addColorStop(0, PALETTE.skyTop);
-  sky.addColorStop(0.52, PALETTE.skyMid);
-  sky.addColorStop(0.86, PALETTE.skyHorizon);
-  sky.addColorStop(1, '#f0be82');
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
-
-  // Warm sun glow on upper-left sky
-  const sunX = 1040;
-  const sunY = 128;
-  const sunGrad = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 195);
-  sunGrad.addColorStop(0, 'rgba(255, 251, 224, 0.95)');
-  sunGrad.addColorStop(0.28, 'rgba(255, 232, 165, 0.5)');
-  sunGrad.addColorStop(1, 'rgba(255, 220, 140, 0)');
-  ctx.fillStyle = sunGrad;
-  ctx.beginPath();
-  ctx.arc(sunX, sunY, 195, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Drifting layered clouds
-  const cloudDrift = (time * (windActive ? 34 : 7)) % (WORLD_WIDTH + 240);
-  const clouds = [
-    { x: 140, y: 112, s: 1.05 },
-    { x: 470, y: 86, s: 0.85 },
-    { x: 820, y: 130, s: 1.15 },
-    { x: 1180, y: 94, s: 0.78 },
-  ];
-  for (const cl of clouds) {
-    const cx = ((cl.x + cloudDrift) % (WORLD_WIDTH + 240)) - 120;
     ctx.save();
-    ctx.translate(cx, cl.y);
-    ctx.scale(cl.s, cl.s);
-    ctx.fillStyle = 'rgba(255, 250, 240, 0.78)';
+    // Deterministic camera shake on heavy impact / explosion / earthquake
+    let shakeX = 0;
+    let shakeY = 0;
+    if (world.shakeTime > 0) {
+      const t = world.physics.time * 55;
+      shakeX = Math.sin(t) * world.shakeMag * (world.shakeTime / 0.36);
+      shakeY = Math.cos(t * 1.3) * world.shakeMag * 0.7 * (world.shakeTime / 0.36);
+    } else if (world.physics.quakeTimer > 0) {
+      const t = world.physics.time * 47;
+      shakeX = Math.sin(t) * 4.5 * world.physics.quakeStrength;
+      shakeY = Math.cos(t * 1.4) * 2.5 * world.physics.quakeStrength;
+    }
+    ctx.translate(shakeX, shakeY);
+
+    this.drawSkyAndParallax(ctx, W, H, world.physics.time, world.mode);
+
+    if (state.isBuildMode) {
+      this.drawBlueprintGrid(ctx, W, H);
+    }
+
+    if (world.canyon) {
+      this.drawCanyonWater(ctx, world.canyon, world.physics.time);
+    }
+
+    this.drawTerrain(ctx, world.terrainRects, world.canyon);
+    this.drawModeProps(ctx, world);
+
+    // Draw fan slipstreams behind bodies
+    this.drawFanCones(ctx, world);
+
+    // Draw ropes & springs behind bodies
+    for (const c of world.physics.constraints) {
+      if (c.type !== 'pin') drawConstraint(ctx, c);
+    }
+
+    // Soft ground contact shadows
+    this.drawShadows(ctx, world);
+
+    // Projectile motion trails
+    this.drawTrails(ctx, world);
+
+    // Rigid bodies
+    for (const b of world.physics.bodies) {
+      drawBody(ctx, b, world.physics.time);
+    }
+
+    // Brass hinge pins on top
+    for (const c of world.physics.constraints) {
+      if (c.type === 'pin') drawConstraint(ctx, c);
+    }
+
+    // Wind streaks, shockwaves, particles, confetti
+    this.drawWindStreaks(ctx, world.windStreaks, world.physics.windTimer > 0, world.physics.time);
+    this.drawShockwaves(ctx, world.shockwaves);
+    this.drawParticles(ctx, world.particles);
+    this.drawConfetti(ctx, world.confetti);
+
+    // Interactive build / slingshot overlay
+    this.drawInputOverlay(ctx, input, state);
+
+    ctx.restore();
+  }
+
+  drawSkyAndParallax(ctx, W, H, time, mode) {
+    // Rich golden-hour sky gradient
+    const sky = ctx.createLinearGradient(0, 0, 0, VIEWPORT.groundY);
+    sky.addColorStop(0, PALETTE.skyTop);
+    sky.addColorStop(0.56, PALETTE.skyMid);
+    sky.addColorStop(1, PALETTE.skyHorizon);
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    // Warm sun + atmospheric glow + subtle diagonal shafts
+    const sunX = 1045;
+    const sunY = 128;
+    const glow = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, 195);
+    glow.addColorStop(0, 'rgba(255, 250, 225, 0.92)');
+    glow.addColorStop(0.24, 'rgba(255, 224, 150, 0.42)');
+    glow.addColorStop(0.65, 'rgba(255, 195, 118, 0.12)');
+    glow.addColorStop(1, 'rgba(255, 195, 118, 0)');
+    ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(-32, 4, 24, 0, Math.PI * 2);
-    ctx.arc(0, -6, 32, 0, Math.PI * 2);
-    ctx.arc(36, 4, 22, 0, Math.PI * 2);
-    ctx.arc(14, 10, 22, 0, Math.PI * 2);
+    ctx.arc(sunX, sunY, 195, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle sunlit shafts
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 240, 200, 0.05)';
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(sunX - 30 + i * 25, sunY);
+      ctx.lineTo(sunX - 420 + i * 190, VIEWPORT.groundY);
+      ctx.lineTo(sunX - 300 + i * 190, VIEWPORT.groundY);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Soft layered clouds
+    const cloudDefs = [
+      { x: 110, y: 118, s: 1.05 },
+      { x: 420, y: 84, s: 0.85 },
+      { x: 745, y: 122, s: 1.15 },
+      { x: 1110, y: 98, s: 0.78 },
+    ];
+    for (const c of cloudDefs) {
+      const cx = ((c.x + time * 5 * c.s) % (W + 180)) - 90;
+      this.drawCloud(ctx, cx, c.y, c.s);
+    }
+
+    // Layer 1: Far misty alpine mountains
+    ctx.fillStyle = PALETTE.mountainFar;
+    ctx.beginPath();
+    ctx.moveTo(0, VIEWPORT.groundY);
+    const farPts = [
+      [0, 390], [130, 290], [270, 365], [450, 245], [610, 345],
+      [780, 255], [960, 330], [1120, 260], [1280, 340],
+    ];
+    for (const [px, py] of farPts) ctx.lineTo(px, py);
+    ctx.lineTo(W, VIEWPORT.groundY);
+    ctx.closePath();
+    ctx.fill();
+
+    // Sunlit ridge highlights on far peaks
+    ctx.fillStyle = 'rgba(255, 236, 204, 0.14)';
+    ctx.beginPath();
+    ctx.moveTo(450, 245);
+    ctx.lineTo(525, 298);
+    ctx.lineTo(475, 310);
+    ctx.closePath();
+    ctx.moveTo(780, 255);
+    ctx.lineTo(855, 305);
+    ctx.lineTo(800, 315);
+    ctx.closePath();
+    ctx.fill();
+
+    // Layer 2: Mid-ground valley hills + distant workshop crane/windmill silhouettes
+    ctx.fillStyle = PALETTE.mountainMid;
+    ctx.beginPath();
+    ctx.moveTo(0, VIEWPORT.groundY);
+    ctx.quadraticCurveTo(180, 365, 390, 435);
+    ctx.quadraticCurveTo(610, 345, 860, 425);
+    ctx.quadraticCurveTo(1090, 355, W, 415);
+    ctx.lineTo(W, VIEWPORT.groundY);
+    ctx.closePath();
+    ctx.fill();
+
+    this.drawDistantWorkshopSilhouettes(ctx, time);
+
+    // Layer 3: Near timberland ridge & steel workshop trusses along the edges
+    ctx.fillStyle = PALETTE.hillsNear;
+    ctx.beginPath();
+    ctx.moveTo(0, VIEWPORT.groundY);
+    ctx.quadraticCurveTo(150, 455, 330, 495);
+    ctx.quadraticCurveTo(640, 468, 940, 492);
+    ctx.quadraticCurveTo(1140, 448, W, 488);
+    ctx.lineTo(W, VIEWPORT.groundY);
+    ctx.closePath();
+    ctx.fill();
+
+    // Near-side workshop gantry silhouettes framing the proving ground
+    this.drawForegroundWorkshopGantry(ctx, mode);
+  }
+
+  drawCloud(ctx, x, y, s) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+    // Warm sunlit under-shadow
+    ctx.fillStyle = 'rgba(255, 214, 165, 0.55)';
+    ctx.beginPath();
+    ctx.arc(-22, 8, 22, 0, Math.PI * 2);
+    ctx.arc(8, 10, 26, 0, Math.PI * 2);
+    ctx.arc(36, 8, 20, 0, Math.PI * 2);
+    ctx.fill();
+    // Bright white cloud puffs
+    ctx.fillStyle = 'rgba(252, 250, 245, 0.9)';
+    ctx.beginPath();
+    ctx.arc(-24, 2, 22, 0, Math.PI * 2);
+    ctx.arc(4, -6, 29, 0, Math.PI * 2);
+    ctx.arc(34, 2, 21, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
 
-  // Far alpine ridge silhouette
-  ctx.fillStyle = 'rgba(71, 106, 138, 0.56)';
-  ctx.beginPath();
-  ctx.moveTo(0, 560);
-  ctx.lineTo(0, 390);
-  ctx.lineTo(175, 292);
-  ctx.lineTo(340, 365);
-  ctx.lineTo(540, 250);
-  ctx.lineTo(720, 350);
-  ctx.lineTo(930, 265);
-  ctx.lineTo(1120, 345);
-  ctx.lineTo(1280, 290);
-  ctx.lineTo(1280, 560);
-  ctx.closePath();
-  ctx.fill();
-
-  // Near pine-crested foothills
-  ctx.fillStyle = 'rgba(54, 88, 102, 0.65)';
-  ctx.beginPath();
-  ctx.moveTo(0, 620);
-  ctx.lineTo(0, 445);
-  ctx.lineTo(140, 390);
-  ctx.lineTo(295, 435);
-  ctx.lineTo(485, 360);
-  ctx.lineTo(660, 430);
-  ctx.lineTo(845, 372);
-  ctx.lineTo(1060, 438);
-  ctx.lineTo(1280, 385);
-  ctx.lineTo(1280, 620);
-  ctx.closePath();
-  ctx.fill();
-
-  // Wind ribbon streaks if wind is enabled
-  if (windActive) {
+  drawDistantWorkshopSilhouettes(ctx, time) {
     ctx.save();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
-    ctx.lineWidth = 2;
-    ctx.lineCap = 'round';
-    for (let i = 0; i < 10; i++) {
-      const y = 92 + i * 44;
-      const x = ((time * 420 + i * 173) % (WORLD_WIDTH + 180)) - 120;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.quadraticCurveTo(x + 45, y - 5, x + 95, y);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-}
+    ctx.fillStyle = 'rgba(30, 47, 60, 0.55)';
+    ctx.strokeStyle = 'rgba(30, 47, 60, 0.55)';
 
-function drawDraftingGrid(ctx, modeState) {
-  const alpha = modeState === 'build' ? 1 : 0.25;
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  const step = PHYSICS.gridSize;
-
-  ctx.beginPath();
-  ctx.strokeStyle = PALETTE.gridLine;
-  ctx.lineWidth = 1;
-  for (let x = 0; x <= WORLD_WIDTH; x += step) {
-    if (x % (step * 4) === 0) continue;
-    ctx.moveTo(x, 54);
-    ctx.lineTo(x, WORLD_HEIGHT - 84);
-  }
-  for (let y = 54; y <= WORLD_HEIGHT - 84; y += step) {
-    if (y % (step * 4) === 0) continue;
-    ctx.moveTo(0, y);
-    ctx.lineTo(WORLD_WIDTH, y);
-  }
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.strokeStyle = PALETTE.gridMajor;
-  ctx.lineWidth = 1;
-  for (let x = 0; x <= WORLD_WIDTH; x += step * 4) {
-    ctx.moveTo(x, 54);
-    ctx.lineTo(x, WORLD_HEIGHT - 84);
-  }
-  for (let y = 72; y <= WORLD_HEIGHT - 84; y += step * 4) {
-    ctx.moveTo(0, y);
-    ctx.lineTo(WORLD_WIDTH, y);
-  }
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawTerrainBlock(ctx, b) {
-  if (b.material === 'wood' || b.material === 'crate') {
-    drawPartBody(ctx, b, 0, false);
-    return;
-  }
-
-  ctx.save();
-  ctx.translate(b.x, b.y);
-  ctx.rotate(b.angle);
-
-  if (b.material === 'steel') {
-    // Reinforced steel seismic shake table
-    const hw = b.w * 0.5;
-    const hh = b.h * 0.5;
-    const grad = ctx.createLinearGradient(0, -hh, 0, hh);
-    grad.addColorStop(0, '#94a3b8');
-    grad.addColorStop(0.5, '#475569');
-    grad.addColorStop(1, '#1e293b');
-    ctx.fillStyle = grad;
-    ctx.fillRect(-hw, -hh, b.w, b.h);
-    // Hazard yellow-black stripes on shake table edges
-    ctx.fillStyle = '#f59e0b';
-    for (let x = -hw + 8; x < hw - 16; x += 28) {
-      ctx.fillRect(x, hh - 6, 14, 5);
-    }
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(-hw, -hh, b.w, b.h);
-    ctx.restore();
-    return;
-  }
-
-  const hw = b.w * 0.5;
-  const hh = b.h * 0.5;
-
-  // Stratified earth body
-  const earthGrad = ctx.createLinearGradient(0, -hh, 0, hh);
-  earthGrad.addColorStop(0, PALETTE.soilTop);
-  earthGrad.addColorStop(0.24, PALETTE.soilMid);
-  earthGrad.addColorStop(1, PALETTE.soilDeep);
-  ctx.fillStyle = earthGrad;
-  ctx.fillRect(-hw, -hh, b.w, b.h);
-
-  // Subtle rock strata bands
-  ctx.fillStyle = 'rgba(26, 18, 12, 0.24)';
-  for (let y = -hh + 34; y < hh - 10; y += 36) {
-    ctx.fillRect(-hw + 4, y, b.w - 8, 11);
-  }
-
-  // Embedded pebble flecks
-  ctx.fillStyle = 'rgba(215, 190, 155, 0.14)';
-  for (let x = -hw + 22; x < hw - 22; x += 54) {
-    ctx.fillRect(x, -hh + 26, 14, 6);
-    ctx.fillRect(x + 20, -hh + 56, 10, 5);
-  }
-
-  // Lush mossy grass turf cap
-  ctx.fillStyle = PALETTE.grassTop;
-  ctx.fillRect(-hw, -hh, b.w, 16);
-  ctx.fillStyle = PALETTE.grassEdge;
-  ctx.fillRect(-hw, -hh, b.w, 6);
-
-  // Grass tufts
-  ctx.fillStyle = '#3f7c2b';
-  for (let x = -hw + 14; x < hw - 14; x += 26) {
+    // Left valley windmill silhouette
+    const wx = 172;
+    const wy = 408;
     ctx.beginPath();
-    ctx.moveTo(x, -hh + 15);
-    ctx.lineTo(x + 6, -hh + 22);
-    ctx.lineTo(x + 12, -hh + 15);
+    ctx.moveTo(wx - 12, wy + 55);
+    ctx.lineTo(wx - 6, wy);
+    ctx.lineTo(wx + 6, wy);
+    ctx.lineTo(wx + 12, wy + 55);
+    ctx.closePath();
     ctx.fill();
-  }
 
-  ctx.strokeStyle = '#241a12';
-  ctx.lineWidth = 2.2;
-  ctx.strokeRect(-hw, -hh, b.w, b.h);
-  ctx.restore();
-}
-
-function drawWorldProps(ctx, meta, time, world) {
-  // Canyon gorge river mist & timber retaining pilings
-  if (meta.canyon) {
-    const { leftX, rightX, deckY, floorY } = meta.canyon;
-    const mistGrad = ctx.createLinearGradient(0, deckY + 60, 0, floorY);
-    mistGrad.addColorStop(0, 'rgba(186, 224, 245, 0)');
-    mistGrad.addColorStop(0.6, 'rgba(147, 197, 232, 0.32)');
-    mistGrad.addColorStop(1, 'rgba(56, 128, 178, 0.65)');
-    ctx.fillStyle = mistGrad;
-    ctx.fillRect(leftX, deckY + 60, rightX - leftX, floorY - deckY - 60);
-
-    // Shimmering river surface at bottom of canyon
-    ctx.fillStyle = '#2b7ba6';
-    ctx.fillRect(leftX, floorY - 22, rightX - leftX, 24);
-    ctx.strokeStyle = 'rgba(224, 242, 254, 0.55)';
-    ctx.lineWidth = 2;
-    for (let x = leftX + 20; x < rightX - 40; x += 68) {
-      const waveX = x + Math.sin(time * 2.5 + x * 0.04) * 8;
-      ctx.beginPath();
-      ctx.moveTo(waveX, floorY - 12);
-      ctx.lineTo(waveX + 34, floorY - 12);
-      ctx.stroke();
-    }
-
-    // Timber abutment retaining walls on cliff edges
-    ctx.fillStyle = '#7c4a21';
-    ctx.strokeStyle = '#3b1e08';
-    ctx.lineWidth = 2;
-    ctx.fillRect(leftX - 18, deckY + 4, 18, 92);
-    ctx.strokeRect(leftX - 18, deckY + 4, 18, 92);
-    ctx.fillRect(rightX, deckY + 4, 18, 92);
-    ctx.strokeRect(rightX, deckY + 4, 18, 92);
-  }
-
-  // Shake-table hydraulic pistons in Quake Tower mode
-  if (meta.shakeTable) {
-    const st = meta.shakeTable;
-    for (const px of [st.x + 70, st.x + st.w * 0.5, st.x + st.w - 70]) {
-      ctx.fillStyle = '#334155';
-      ctx.fillRect(px - 18, st.y + st.h, 36, 24);
-      ctx.fillStyle = '#cbd5e1';
-      ctx.fillRect(px - 8, st.y + st.h - 4, 16, 16);
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.6;
-      ctx.strokeRect(px - 18, st.y + st.h, 36, 24);
-    }
-  }
-
-  // Checkered Finish Flag in Bridge Crossing
-  if (meta.finishFlag) {
-    const { x, y } = meta.finishFlag;
+    // Spinning distant windmill sails
     ctx.save();
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x, y - 96);
-    ctx.stroke();
-
-    // Waving checkered flag
-    const wave = Math.sin(time * 5) * 3;
-    const fx = x + 2;
-    const fy = y - 94;
-    const cols = 4;
-    const rows = 3;
-    const cw = 11;
-    const ch = 10;
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        ctx.fillStyle = (r + c) % 2 === 0 ? '#0f172a' : '#f8fafc';
-        ctx.fillRect(fx + c * cw, fy + r * ch + (c * wave) * 0.25, cw, ch);
-      }
-    }
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 1.4;
-    ctx.strokeRect(fx, fy, cols * cw, rows * ch);
-
-    // Banner tag
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-    ctx.fillRect(x - 32, y - 118, 68, 20);
-    ctx.fillStyle = '#4ade80';
-    ctx.font = 'bold 11px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('FINISH', x + 2, y - 108);
-    ctx.restore();
-  }
-
-  // Height Ruler in Quake Tower
-  if (meta.heightRuler) {
-    const { x, baseY, targetY, pixelsPerMeter } = meta.heightRuler;
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(x, baseY);
-    ctx.lineTo(x, 120);
-    ctx.stroke();
-
-    ctx.font = 'bold 11px system-ui, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (let m = 5; m <= 25; m += 5) {
-      const py = baseY - m * pixelsPerMeter;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-      ctx.beginPath();
-      ctx.moveTo(x - 8, py);
-      ctx.lineTo(x + 8, py);
-      ctx.stroke();
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(`${m}m`, x - 12, py);
-    }
-
-    // Target height dashed line
-    ctx.strokeStyle = PALETTE.goalLine;
-    ctx.lineWidth = 2;
-    ctx.setLineDash([8, 6]);
-    ctx.beginPath();
-    ctx.moveTo(x, targetY);
-    ctx.lineTo(960, targetY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.fillStyle = 'rgba(22, 101, 52, 0.9)';
-    ctx.fillRect(855, targetY - 22, 108, 20);
-    ctx.fillStyle = '#bbf7d0';
-    ctx.textAlign = 'center';
-    ctx.fillText('TARGET 20m', 909, targetY - 12);
-    ctx.restore();
-  }
-
-  // Collapse Line in Demolition
-  if (meta.collapseLineY != null) {
-    const cy = meta.collapseLineY;
-    ctx.save();
-    ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+    ctx.translate(wx, wy + 4);
+    ctx.rotate(time * 0.45);
     ctx.lineWidth = 2.4;
-    ctx.setLineDash([10, 7]);
-    ctx.beginPath();
-    ctx.moveTo(680, cy);
-    ctx.lineTo(1160, cy);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.fillStyle = 'rgba(127, 29, 29, 0.92)';
-    ctx.fillRect(1024, cy - 24, 136, 22);
-    ctx.fillStyle = '#fecaca';
-    ctx.font = 'bold 11px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('COLLAPSE LINE', 1092, cy - 13);
-
-    // Timber slingshot fork post on artillery mound
-    if (meta.slingshotOrigin) {
-      const sx = meta.slingshotOrigin.x;
-      const sy = meta.slingshotOrigin.y;
-      ctx.strokeStyle = '#5c3314';
-      ctx.lineWidth = 10;
-      ctx.lineCap = 'round';
+    for (let i = 0; i < 4; i++) {
+      ctx.rotate(Math.PI * 0.5);
       ctx.beginPath();
-      ctx.moveTo(sx, sy + 64);
-      ctx.lineTo(sx, sy + 18);
-      ctx.lineTo(sx - 15, sy - 10);
-      ctx.moveTo(sx, sy + 18);
-      ctx.lineTo(sx + 15, sy - 10);
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -34);
       ctx.stroke();
-
-      ctx.strokeStyle = '#9a5b25';
-      ctx.lineWidth = 5.5;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy + 64);
-      ctx.lineTo(sx, sy + 18);
-      ctx.lineTo(sx - 15, sy - 10);
-      ctx.moveTo(sx, sy + 18);
-      ctx.lineTo(sx + 15, sy - 10);
-      ctx.stroke();
+      ctx.fillRect(1, -30, 7, 18);
     }
     ctx.restore();
-  }
 
-  // Draw steel cliff / foundation anchor sockets
-  for (const a of meta.anchors) {
-    ctx.save();
-    ctx.fillStyle = '#1e293b';
-    ctx.strokeStyle = '#f59e0b';
+    // Distant workshop water tower / shed on right ridge
+    const tx = 1145;
+    const ty = 398;
+    ctx.fillRect(tx - 16, ty, 32, 22);
+    ctx.beginPath();
+    ctx.moveTo(tx - 20, ty);
+    ctx.lineTo(tx, ty - 14);
+    ctx.lineTo(tx + 20, ty);
+    ctx.closePath();
+    ctx.fill();
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    ctx.arc(a.x, a.y, 7, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(tx - 12, ty + 22);
+    ctx.lineTo(tx - 18, ty + 55);
+    ctx.moveTo(tx + 12, ty + 22);
+    ctx.lineTo(tx + 18, ty + 55);
+    ctx.moveTo(tx - 14, ty + 38);
+    ctx.lineTo(tx + 14, ty + 38);
     ctx.stroke();
-    ctx.fillStyle = '#fde68a';
-    ctx.beginPath();
-    ctx.arc(a.x, a.y, 2.5, 0, Math.PI * 2);
-    ctx.fill();
     ctx.restore();
   }
 
-  // Earthquake seismograph badge when active
-  if (world.quakeTime > 0) {
+  drawForegroundWorkshopGantry(ctx, mode) {
     ctx.save();
-    const bx = WORLD_WIDTH * 0.5 - 115;
-    const by = 64;
-    ctx.fillStyle = 'rgba(127, 29, 29, 0.9)';
-    ctx.strokeStyle = '#fb923c';
-    ctx.lineWidth = 2;
-    ctx.fillRect(bx, by, 230, 34);
-    ctx.strokeRect(bx, by, 230, 34);
-    ctx.fillStyle = '#fef08a';
-    ctx.font = 'bold 13px system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`QUAKE ${world.quakeTime.toFixed(1)}s`, bx + 12, by + 17);
+    ctx.strokeStyle = PALETTE.workshopBeam;
+    ctx.lineWidth = 3;
 
-    // Live seismic waveform
-    ctx.strokeStyle = '#fde047';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    for (let i = 0; i <= 88; i += 4) {
-      const wy = by + 17 + Math.sin(time * 36 + i * 0.4) * Math.sin(i * 0.14) * 10;
-      if (i === 0) ctx.moveTo(bx + 126 + i, wy);
-      else ctx.lineTo(bx + 126 + i, wy);
+    // Subtle steel workshop frame columns on far left & far right edges
+    for (const gx of [26, 1254]) {
+      ctx.beginPath();
+      ctx.moveTo(gx - 12, VIEWPORT.groundY);
+      ctx.lineTo(gx - 12, 190);
+      ctx.moveTo(gx + 12, VIEWPORT.groundY);
+      ctx.lineTo(gx + 12, 190);
+      for (let y = 210; y < VIEWPORT.groundY; y += 34) {
+        ctx.moveTo(gx - 12, y);
+        ctx.lineTo(gx + 12, y + 34);
+        ctx.moveTo(gx + 12, y);
+        ctx.lineTo(gx - 12, y + 34);
+      }
+      ctx.stroke();
     }
-    ctx.stroke();
+
+    // Overhead workshop crane gantry for Load Test mode
+    if (mode === 'loadtest') {
+      const cx = 630;
+      const topY = 175;
+      ctx.strokeStyle = 'rgba(30, 41, 59, 0.72)';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(320, topY, 620, 22);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let x = 320; x < 920; x += 30) {
+        ctx.moveTo(x, topY);
+        ctx.lineTo(x + 15, topY + 22);
+        ctx.lineTo(x + 30, topY);
+      }
+      ctx.stroke();
+
+      // Yellow industrial trolley + steel hoist cable
+      ctx.fillStyle = '#f59e0b';
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 2;
+      ctx.fillRect(cx - 32, topY + 2, 64, 24);
+      ctx.strokeRect(cx - 32, topY + 2, 64, 24);
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(cx, topY + 26);
+      ctx.lineTo(cx, topY + 66);
+      ctx.stroke();
+      // Hoist hook
+      ctx.beginPath();
+      ctx.arc(cx, topY + 74, 8, -Math.PI * 0.4, Math.PI * 1.15);
+      ctx.stroke();
+
+      // Crisp load-zone banner
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+      ctx.beginPath();
+      ctx.roundRect(cx - 72, topY - 26, 144, 22, 6);
+      ctx.fill();
+      ctx.fillStyle = '#fde047';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('CRANE LOAD DROPPER', cx, topY - 15);
+    }
+
     ctx.restore();
   }
-}
 
-function drawContactShadows(ctx, world) {
-  const terrains = world.bodies.filter((b) => b.isStatic && b.tag === 'terrain' && Math.abs(b.angle) < 0.05);
-  ctx.save();
-  for (const b of world.bodies) {
-    if (b.isStatic || b.layer === 0) continue;
-    const bottomY = b.y + (b.kind === 'circle' ? b.radius : Math.max(b.w, b.h) * 0.48);
-    let bestGroundY = null;
-    for (const t of terrains) {
-      if (b.x >= t.x - t.w * 0.5 && b.x <= t.x + t.w * 0.5) {
-        const topY = t.y - t.h * 0.5;
-        if (topY >= bottomY - 12 && topY - bottomY < 58) {
-          if (bestGroundY === null || topY < bestGroundY) bestGroundY = topY;
+  drawBlueprintGrid(ctx, W, H) {
+    ctx.save();
+    const g = VIEWPORT.gridSize;
+    for (let x = 0; x <= W; x += g) {
+      ctx.strokeStyle = x % (g * 5) === 0 ? PALETTE.blueprintMajor : PALETTE.blueprintGrid;
+      ctx.lineWidth = x % (g * 5) === 0 ? 1.1 : 0.7;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, VIEWPORT.groundY);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= VIEWPORT.groundY; y += g) {
+      ctx.strokeStyle = y % (g * 5) === 0 ? PALETTE.blueprintMajor : PALETTE.blueprintGrid;
+      ctx.lineWidth = y % (g * 5) === 0 ? 1.1 : 0.7;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawCanyonWater(ctx, canyon, time) {
+    // Deep misty gorge cliff backdrop beneath the bridge span
+    const gorgeGrad = ctx.createLinearGradient(0, canyon.top, 0, canyon.waterY);
+    gorgeGrad.addColorStop(0, '#365872');
+    gorgeGrad.addColorStop(1, '#203d52');
+    ctx.fillStyle = gorgeGrad;
+    ctx.fillRect(canyon.left - 4, canyon.top, canyon.right - canyon.left + 8, canyon.waterY - canyon.top + 4);
+
+    // Shimmering river water
+    const grad = ctx.createLinearGradient(0, canyon.waterY, 0, VIEWPORT.height);
+    grad.addColorStop(0, '#46a5cc');
+    grad.addColorStop(0.32, PALETTE.waterTop);
+    grad.addColorStop(1, PALETTE.waterDeep);
+    ctx.fillStyle = grad;
+    ctx.fillRect(canyon.left - 8, canyon.waterY, canyon.right - canyon.left + 16, VIEWPORT.height - canyon.waterY);
+
+    // Bright surface highlight line
+    ctx.fillStyle = 'rgba(224, 247, 255, 0.55)';
+    ctx.fillRect(canyon.left - 4, canyon.waterY, canyon.right - canyon.left + 8, 3);
+
+    // Animated water shimmer ripples
+    ctx.strokeStyle = 'rgba(224, 247, 255, 0.42)';
+    ctx.lineWidth = 2;
+    for (let row = 0; row < 4; row++) {
+      const y = canyon.waterY + 12 + row * 16;
+      const shift = Math.sin(time * 2.4 + row * 1.4) * 18;
+      ctx.beginPath();
+      ctx.moveTo(canyon.left + 35 + shift, y);
+      ctx.lineTo(canyon.left + 165 + shift, y);
+      ctx.moveTo(canyon.left + 265 - shift, y);
+      ctx.lineTo(canyon.right - 45 - shift, y);
+      ctx.stroke();
+    }
+  }
+
+  drawTerrain(ctx, rects, canyon) {
+    for (const r of rects) {
+      // Layered soil body
+      const soilGrad = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
+      soilGrad.addColorStop(0, PALETTE.soilTop);
+      soilGrad.addColorStop(0.55, PALETTE.soilStripe);
+      soilGrad.addColorStop(1, '#311e10');
+      ctx.fillStyle = soilGrad;
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+
+      // Horizontal sedimentary earth bands & embedded pebbles
+      ctx.fillStyle = 'rgba(24, 13, 6, 0.28)';
+      for (let sy = r.y + 28; sy < r.y + r.h; sy += 26) {
+        ctx.fillRect(r.x, sy, r.w, 8);
+      }
+
+      // Masonry stone blocks along canyon abutment walls
+      if (canyon && r.y === VIEWPORT.groundY) {
+        ctx.fillStyle = '#64748b';
+        ctx.strokeStyle = '#1e293b';
+        ctx.lineWidth = 1.5;
+        const isLeftBank = r.x < 100;
+        const wallX = isLeftBank ? r.x + r.w - 28 : r.x;
+        for (let by = r.y + 14; by < r.y + 150; by += 18) {
+          ctx.fillRect(wallX, by, 28, 16);
+          ctx.strokeRect(wallX, by, 28, 16);
         }
       }
-    }
-    if (bestGroundY === null) continue;
-    const gap = Math.max(0, bestGroundY - bottomY);
-    const fade = Math.max(0, 1 - gap / 58);
-    const radius = b.kind === 'circle' ? b.radius * 0.95 : Math.min(54, b.w * 0.42);
-    ctx.fillStyle = `rgba(15, 23, 42, ${0.26 * fade})`;
-    ctx.beginPath();
-    ctx.ellipse(b.x, bestGroundY + 2, radius * (0.75 + 0.25 * fade), 4.5 * fade + 1.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.restore();
-}
 
-function drawProjectileTrails(ctx, world) {
-  for (const b of world.bodies) {
-    if (!b.trail || b.trail.length < 2) continue;
+      // Lush grass top cap
+      const grassGrad = ctx.createLinearGradient(0, r.y, 0, r.y + 14);
+      grassGrad.addColorStop(0, '#72c949');
+      grassGrad.addColorStop(1, PALETTE.grassDark);
+      ctx.fillStyle = grassGrad;
+      ctx.fillRect(r.x, r.y, r.w, 13);
+
+      // Subtle grass blades along the turf edge
+      ctx.fillStyle = '#4e9f34';
+      for (let gx = r.x + 8; gx < r.x + r.w - 8; gx += 18) {
+        ctx.beginPath();
+        ctx.moveTo(gx, r.y + 13);
+        ctx.lineTo(gx + 5, r.y + 19);
+        ctx.lineTo(gx + 10, r.y + 13);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = '#1f2d14';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+    }
+  }
+
+  drawModeProps(ctx, world) {
+    const gY = VIEWPORT.groundY;
+
+    // Finish flag (Bridge Crossing)
+    if (world.finishX) {
+      const fx = world.finishX;
+      ctx.save();
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(fx, gY);
+      ctx.lineTo(fx, gY - 98);
+      ctx.stroke();
+
+      // Checkered banner
+      const cols = 5;
+      const rows = 3;
+      const cw = 9;
+      const ch = 9;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          ctx.fillStyle = (r + c) % 2 === 0 ? '#f8fafc' : '#0f172a';
+          ctx.fillRect(fx + 2 + c * cw, gY - 94 + r * ch, cw, ch);
+        }
+      }
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(fx + 2, gY - 94, cols * cw, rows * ch);
+
+      // FINISH sign pill
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.roundRect(fx - 30, gY - 122, 68, 22, 6);
+      ctx.fill();
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#34d399';
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('FINISH', fx + 4, gY - 111);
+      ctx.restore();
+    }
+
+    // Slingshot fork (Demolition & Target Strike)
+    if (world.slingshot) {
+      const { x, y } = world.slingshot;
+      ctx.save();
+      ctx.strokeStyle = '#6b3a17';
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 11;
+      ctx.beginPath();
+      ctx.moveTo(x, gY - 58);
+      ctx.lineTo(x, y + 12);
+      ctx.lineTo(x - 16, y - 16);
+      ctx.moveTo(x, y + 12);
+      ctx.lineTo(x + 16, y - 16);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#a8642d';
+      ctx.lineWidth = 6;
+      ctx.stroke();
+
+      // Elastic sling band
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(x - 15, y - 14);
+      ctx.quadraticCurveTo(x, y - 4, x + 15, y - 14);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Collapse threshold line (Demolition)
+    if (world.collapseLineY) {
+      const y = world.collapseLineY;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([10, 7]);
+      ctx.beginPath();
+      ctx.moveTo(670, y);
+      ctx.lineTo(1160, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = '#991b1b';
+      ctx.beginPath();
+      ctx.roundRect(1028, y - 13, 126, 24, 5);
+      ctx.fill();
+      ctx.strokeStyle = '#fca5a5';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = '#fef2f2';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('COLLAPSE LINE', 1091, y - 1);
+      ctx.restore();
+    }
+
+    // Tower height ruler (Quake Tower)
+    if (world.mode === 'tower') {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.35)';
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.82)';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      for (const m of [4, 8, 12]) {
+        const ry = gY - m * 26;
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.moveTo(420, ry);
+        ctx.lineTo(860, ry);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillText(`${m}m`, 868, ry + 4);
+      }
+      ctx.restore();
+    }
+  }
+
+  drawFanCones(ctx, world) {
+    for (const b of world.physics.bodies) {
+      if (b.kind !== 'fan') continue;
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.rotate(b.angle);
+
+      const grad = ctx.createLinearGradient(18, 0, b.fanRange, 0);
+      grad.addColorStop(0, 'rgba(94, 234, 212, 0.32)');
+      grad.addColorStop(0.6, 'rgba(94, 234, 212, 0.12)');
+      grad.addColorStop(1, 'rgba(94, 234, 212, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(18, -b.h * 0.42);
+      ctx.lineTo(b.fanRange, -b.fanHalfWidth * 1.25);
+      ctx.lineTo(b.fanRange, b.fanHalfWidth * 1.25);
+      ctx.lineTo(18, b.h * 0.42);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  drawShadows(ctx, world) {
+    const gY = VIEWPORT.groundY;
     ctx.save();
-    for (let i = 1; i < b.trail.length; i++) {
-      const t = i / b.trail.length;
-      ctx.strokeStyle = b.tag === 'projectile'
-        ? `rgba(255, 237, 213, ${t * 0.72})`
-        : `rgba(255, 255, 255, ${t * 0.35})`;
-      ctx.lineWidth = Math.max(1.5, t * (b.kind === 'circle' ? b.radius * 0.7 : 7));
+    for (const b of world.physics.bodies) {
+      if (b.isStatic || b.kind === 'terrain') continue;
+      if (world.canyon && b.x > world.canyon.left && b.x < world.canyon.right) continue;
+      const dist = gY - b.y;
+      if (dist < 0 || dist > 140) continue;
+      const alpha = Math.max(0, 0.28 * (1 - dist / 140));
+      const rx = (b.shape === 'circle' ? b.r : b.w * 0.48) * (1 - dist / 260);
+      ctx.fillStyle = `rgba(15, 23, 42, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(b.x, gY + 2, Math.max(8, rx), 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  drawTrails(ctx, world) {
+    ctx.save();
+    for (const b of world.physics.bodies) {
+      if (!b.trail || b.trail.length < 2) continue;
+      for (let i = 1; i < b.trail.length; i++) {
+        const t = i / b.trail.length;
+        ctx.strokeStyle =
+          b.kind === 'bomb'
+            ? `rgba(251, 146, 60, ${(t * 0.65).toFixed(2)})`
+            : b.kind === 'bowling'
+            ? `rgba(147, 197, 253, ${(t * 0.65).toFixed(2)})`
+            : `rgba(241, 245, 249, ${(t * 0.62).toFixed(2)})`;
+        ctx.lineWidth = 2 + t * 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(b.trail[i - 1].x, b.trail[i - 1].y);
+        ctx.lineTo(b.trail[i].x, b.trail[i].y);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  drawWindStreaks(ctx, streaks, globalWind, time) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (const ws of streaks) {
+      const a = Math.min(1, ws.life / ws.maxLife);
+      const spd = Math.hypot(ws.vx, ws.vy) || 1;
+      const ux = ws.vx / spd;
+      const uy = ws.vy / spd;
+      ctx.strokeStyle = `rgba(167, 243, 208, ${(a * 0.72).toFixed(2)})`;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(ws.x, ws.y);
+      ctx.lineTo(ws.x - ux * ws.len, ws.y - uy * ws.len);
+      ctx.stroke();
+    }
+
+    if (globalWind) {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 8; i++) {
+        const y = 110 + i * 54;
+        const x = ((time * 520 + i * 190) % 1400) - 80;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + 78, y - 5);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  drawShockwaves(ctx, waves) {
+    ctx.save();
+    for (const sw of waves) {
+      const alpha = Math.max(0, sw.life / sw.maxLife);
+      if (sw.fill) {
+        ctx.fillStyle = sw.fill;
+        ctx.beginPath();
+        ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = sw.color;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = sw.width * (0.4 + alpha * 0.8);
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  drawParticles(ctx, particles) {
+    ctx.save();
+    for (const p of particles) {
+      const alpha = Math.max(0, Math.min(1, p.life / p.maxLife));
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+
+      if (p.kind === 'smoke' || p.kind === 'dust' || p.kind === 'fire') {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'shard') {
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle || 0);
+        ctx.beginPath();
+        ctx.moveTo(0, -p.size);
+        ctx.lineTo(p.size * 0.7, 0);
+        ctx.lineTo(0, p.size);
+        ctx.lineTo(-p.size * 0.7, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+        ctx.restore();
+      } else if (p.kind === 'splinter') {
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle || 0);
+        ctx.fillRect(-p.size, -p.size * 0.28, p.size * 2, p.size * 0.56);
+        ctx.restore();
+      } else {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  drawConfetti(ctx, confetti) {
+    ctx.save();
+    for (const c of confetti) {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(c.angle);
+      ctx.fillStyle = c.color;
+      ctx.fillRect(-c.size * 0.5, -c.size * 0.3, c.size, c.size * 0.6);
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  drawInputOverlay(ctx, input, state) {
+    if (!input) return;
+
+    // Active drag placement or slingshot preview
+    if (input.drag) {
+      const d = input.drag;
+      const tool = findTool(d.toolId);
+
+      if (tool.mode === 'sling') {
+        const pullX = d.startX - d.curX;
+        const pullY = d.startY - d.curY;
+        const vx = Math.max(-1050, Math.min(1050, pullX * 5.4));
+        const vy = Math.max(-980, Math.min(980, pullY * 5.4));
+
+        ctx.save();
+        // Pullback rubber line
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(d.startX, d.startY);
+        ctx.lineTo(d.curX, d.curY);
+        ctx.stroke();
+
+        // Dotted parabolic arc preview
+        ctx.fillStyle = 'rgba(254, 240, 138, 0.85)';
+        for (let i = 1; i <= 16; i++) {
+          const t = i * 0.06;
+          const px = d.startX + vx * t;
+          const py = d.startY + vy * t + 0.5 * 860 * t * t;
+          ctx.beginPath();
+          ctx.arc(px, py, Math.max(2, 5.5 - i * 0.22), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+        return;
+      }
+
+      // Build span / spring / rope preview
+      const dx = d.curX - d.startX;
+      const dy = d.curY - d.startY;
+      const len = Math.round(Math.hypot(dx, dy));
+      const deg = ((Math.round((Math.atan2(dy, dx) * 180) / Math.PI) % 360) + 360) % 360;
+
+      ctx.save();
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = tool.thickness || 14;
+      ctx.globalAlpha = 0.52;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(b.trail[i - 1].x, b.trail[i - 1].y);
-      ctx.lineTo(b.trail[i].x, b.trail[i].y);
+      ctx.moveTo(d.startX, d.startY);
+      ctx.lineTo(d.curX, d.curY);
       ctx.stroke();
-    }
-    ctx.restore();
-  }
-}
 
-function drawBuildOverlay(ctx, inputState, time) {
-  if (!inputState) return;
-
-  // Slingshot aiming preview
-  if (inputState.slingshot && inputState.slingshot.active) {
-    const sl = inputState.slingshot;
-    const dx = sl.originX - sl.currX;
-    const dy = sl.originY - sl.currY;
-    const dist = Math.min(180, Math.hypot(dx, dy));
-    const ang = Math.atan2(dy, dx);
-    const launchVx = Math.cos(ang) * dist * 6.4;
-    const launchVy = Math.sin(ang) * dist * 6.4;
-
-    ctx.save();
-    // Elastic sling bands
-    ctx.strokeStyle = '#78350f';
-    ctx.lineWidth = 4.5;
-    ctx.beginPath();
-    ctx.moveTo(sl.originX - 10, sl.originY - 6);
-    ctx.lineTo(sl.currX, sl.currY);
-    ctx.lineTo(sl.originX + 10, sl.originY - 6);
-    ctx.stroke();
-
-    // Dotted parabolic arc
-    for (let i = 1; i <= 18; i++) {
-      const t = i * 0.055;
-      const px = sl.originX + launchVx * t;
-      const py = sl.originY + launchVy * t + 0.5 * PHYSICS.gravity * t * t;
-      const alpha = Math.max(0.15, 1 - i / 20);
-      ctx.fillStyle = `rgba(255, 251, 235, ${alpha})`;
-      ctx.strokeStyle = `rgba(15, 23, 42, ${alpha * 0.7})`;
-      ctx.lineWidth = 1.2;
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
       ctx.beginPath();
-      ctx.arc(px, py, Math.max(2.5, 5.2 - i * 0.16), 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(d.startX, d.startY);
+      ctx.lineTo(d.curX, d.curY);
       ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Golden snap reticles at both endpoints
+      for (const [rx, ry] of [[d.startX, d.startY], [d.curX, d.curY]]) {
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 13, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(rx - 18, ry);
+        ctx.lineTo(rx + 18, ry);
+        ctx.moveTo(rx, ry - 18);
+        ctx.lineTo(rx, ry + 18);
+        ctx.stroke();
+      }
+
+      // High-contrast measurement badge
+      const mx = (d.startX + d.curX) * 0.5 + 36;
+      const my = (d.startY + d.curY) * 0.5 - 38;
+      const text = `${tool.name} • ${len}px • ${deg}°`;
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      const tw = ctx.measureText(text).width + 24;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+      ctx.beginPath();
+      ctx.roundRect(mx - tw * 0.5, my - 15, tw, 30, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.fillStyle = '#fef9c3';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, mx, my);
+      ctx.restore();
+      return;
     }
 
-    // Power badge
-    const pct = Math.round((dist / 180) * 100);
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-    ctx.fillRect(sl.currX - 38, sl.currY + 24, 76, 22);
-    ctx.fillStyle = '#fbbf24';
-    ctx.font = 'bold 12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`PWR ${pct}%`, sl.currX, sl.currY + 35);
-    ctx.restore();
-    return;
-  }
-
-  // Build cursor ghost preview
-  if (inputState.modeState !== 'build' || !inputState.pointerInCanvas) return;
-  const part = PART_BY_ID[inputState.selectedPart];
-  if (!part) return;
-
-  ctx.save();
-
-  // Dragging beam or rope/spring between two points
-  if (inputState.dragStart) {
-    const start = inputState.dragStart;
-    const end = inputState.cursor;
-    const dx = end.x - start.x;
-    const dy = end.y - start.y;
-    const len = Math.hypot(dx, dy);
-    const angle = Math.atan2(dy, dx);
-
-    if (part.kind === 'constraint') {
-      drawConstraint(ctx, {
-        type: part.constraintType,
-        bodyA: null,
-        bodyB: null,
-        localAx: start.x,
-        localAy: start.y,
-        localBx: end.x,
-        localBy: end.y,
-        length: Math.max(20, len),
-        tension: 0.25,
-      });
-    } else if (part.minLen) {
-      const clampedLen = Math.max(part.minLen, Math.min(part.maxLen, len));
-      const cx = start.x + Math.cos(angle) * clampedLen * 0.5;
-      const cy = start.y + Math.sin(angle) * clampedLen * 0.5;
-      drawPartBody(
-        ctx,
-        {
-          kind: 'box',
-          partType: part.id,
-          material: part.material,
-          x: cx,
-          y: cy,
-          w: clampedLen,
-          h: part.h,
-          angle,
-          stress: 0,
-          damage: 0,
-        },
-        time,
-        true
-      );
-      // Dimension & angle callout pill positioned cleanly above snap rings
-      const deg = Math.round(((angle * 180) / Math.PI + 360) % 360);
-      drawBlueprintCallout(ctx, cx, Math.min(start.y, end.y) - 34, `${part.name} • ${Math.round(clampedLen)}px • ${deg}°`);
-    }
-
-    drawSnapRing(ctx, start.x, start.y, true);
-    drawSnapRing(ctx, end.x, end.y, Boolean(inputState.snapPoint));
-    ctx.restore();
-    return;
-  }
-
-  // Hover preview
-  const cx = inputState.cursor.x;
-  const cy = inputState.cursor.y;
-  const ang = inputState.rotation;
-
-  if (part.kind === 'box' || part.kind === 'circle') {
-    drawPartBody(
-      ctx,
-      {
-        kind: part.kind,
-        partType: part.id,
-        material: part.material,
-        x: cx,
-        y: cy,
-        w: part.w || 44,
-        h: part.h || 44,
-        radius: part.radius || 20,
-        angle: ang,
-        isMotor: Boolean(part.isMotor),
-        stress: 0,
-        damage: 0,
-      },
-      time,
-      true
-    );
-
-    const deg = Math.round(((ang * 180) / Math.PI + 360) % 360);
-    const label = part.kind === 'box' ? `${part.name} (${deg}°)` : part.name;
-    drawBlueprintCallout(ctx, cx, cy - (part.radius || part.h * 0.5) - 24, label);
-  } else if (part.id === 'hinge') {
-    drawSnapRing(ctx, cx, cy, true);
-    drawBlueprintCallout(ctx, cx, cy - 24, 'Click to Bolt Pin Hinge');
-  } else if (part.kind === 'constraint') {
-    drawSnapRing(ctx, cx, cy, Boolean(inputState.snapPoint));
-    drawBlueprintCallout(ctx, cx, cy - 24, `Drag to attach ${part.name}`);
-  }
-
-  if (inputState.snapPoint) {
-    drawSnapRing(ctx, inputState.snapPoint.x, inputState.snapPoint.y, true);
-  }
-  ctx.restore();
-}
-
-function drawSnapRing(ctx, x, y, locked) {
-  ctx.save();
-  ctx.strokeStyle = locked ? '#fbbf24' : '#38bdf8';
-  ctx.lineWidth = locked ? 3 : 2;
-  ctx.beginPath();
-  ctx.arc(x, y, locked ? 13 : 9, 0, Math.PI * 2);
-  ctx.stroke();
-
-  ctx.fillStyle = locked ? 'rgba(251, 191, 36, 0.25)' : 'rgba(56, 189, 248, 0.18)';
-  ctx.beginPath();
-  ctx.arc(x, y, locked ? 13 : 9, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Crosshair ticks
-  ctx.beginPath();
-  ctx.moveTo(x - 18, y);
-  ctx.lineTo(x - 10, y);
-  ctx.moveTo(x + 10, y);
-  ctx.lineTo(x + 18, y);
-  ctx.moveTo(x, y - 18);
-  ctx.lineTo(x, y - 10);
-  ctx.moveTo(x, y + 10);
-  ctx.lineTo(x, y + 18);
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawBlueprintCallout(ctx, x, y, text) {
-  ctx.save();
-  ctx.font = 'bold 12px system-ui, sans-serif';
-  const tw = ctx.measureText(text).width;
-  const bw = tw + 18;
-  const bh = 22;
-  const rx = Math.max(12, Math.min(WORLD_WIDTH - bw - 12, x - bw * 0.5));
-  const ry = Math.max(60, y - bh * 0.5);
-
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
-  ctx.strokeStyle = '#f59e0b';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.roundRect(rx, ry, bw, bh, 6);
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.fillStyle = '#fef3c7';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, rx + bw * 0.5, ry + bh * 0.5 + 0.5);
-  ctx.restore();
-}
-
-export function renderScene(ctx, world, meta, particles, inputState, time) {
-  ctx.save();
-  ctx.clearRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
-
-  drawSkyAndMountains(ctx, time, world.windActive);
-
-  // Subtle camera tremor during earthquakes
-  if (world.quakeOffsetX || world.quakeOffsetY) {
-    ctx.translate(world.quakeOffsetX, world.quakeOffsetY);
-  }
-
-  drawDraftingGrid(ctx, inputState ? inputState.modeState : 'play');
-  drawWorldProps(ctx, meta, time, world);
-
-  // Terrain blocks
-  for (const b of world.bodies) {
-    if (b.isStatic && b.tag === 'terrain') {
-      drawTerrainBlock(ctx, b);
+    // Hover snap preview when in BUILD mode
+    if (state.isBuildMode && input.pointer.inside) {
+      const tool = input.getTool();
+      const p = input.snapPoint(input.pointer.x, input.pointer.y);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
+      ctx.stroke();
+      if (tool.id === 'fan') {
+        const rad = (input.rotationDeg * Math.PI) / 180;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(rad);
+        ctx.fillStyle = 'rgba(94, 234, 212, 0.2)';
+        ctx.beginPath();
+        ctx.moveTo(16, -20);
+        ctx.lineTo(140, -45);
+        ctx.lineTo(140, 45);
+        ctx.lineTo(16, 20);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
     }
   }
-
-  drawContactShadows(ctx, world);
-  drawProjectileTrails(ctx, world);
-
-  // Background structural truss beams (layer 0) render behind ropes & foreground vehicles
-  for (const b of world.bodies) {
-    if (b.isStatic || b.layer !== 0) continue;
-    drawPartBody(ctx, b, time, false);
-  }
-
-  // Draw ropes & springs
-  for (const c of world.constraints) {
-    if (c.type === 'rope' || c.type === 'spring') {
-      drawConstraint(ctx, c);
-    }
-  }
-
-  // Foreground dynamic bodies (non-wheels first, then wheels on top so hubs read clearly)
-  for (const b of world.bodies) {
-    if (b.isStatic || b.layer === 0 || b.partType === 'wheel') continue;
-    drawPartBody(ctx, b, time, false);
-  }
-  for (const b of world.bodies) {
-    if (b.isStatic || b.layer === 0 || b.partType !== 'wheel') continue;
-    drawPartBody(ctx, b, time, false);
-  }
-
-  // Draw pin & weld bolts on top of parts
-  for (const c of world.constraints) {
-    if (c.type === 'pin' || c.type === 'weld') {
-      drawConstraint(ctx, c);
-    }
-  }
-
-  particles.draw(ctx);
-  drawBuildOverlay(ctx, inputState, time);
-  ctx.restore();
 }
